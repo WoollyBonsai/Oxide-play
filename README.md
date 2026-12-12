@@ -35,6 +35,31 @@ Oxide-play/
 
 ---
 
+## Quick Test on Windows (2-PC Setup)
+
+On your **Windows 11/10 gaming PC**:
+```powershell
+git clone https://github.com/WoollyBonsai/Oxide-play.git
+cd Oxide-play
+cargo build --release -p oxide-host
+.\target\release\oxide-host.exe --list-interfaces
+.\target\release\oxide-host.exe --add-user woolly --password oxide123
+$env:RUST_LOG="info"
+.\target\release\oxide-host.exe --bind-ip 0.0.0.0 --port 48010
+```
+*(Allow UDP port `48010` through Windows Firewall; install [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases) if testing virtual Xbox 360 / DualShock 4 gamepads.)*
+
+On your **client PC (Linux / Windows)**:
+```bash
+cargo run --release -p oxide-client -- \
+  --host <WINDOWS_IP> --port 48010 \
+  --user woolly --password oxide123 \
+  --fingerprint "<TLS_SHA256_FROM_HOST>" \
+  --stream-seconds 4 --test-gamepad --dump-h264 test_capture.h264
+```
+
+---
+
 ## License
 
 Licensed under the **GNU General Public License v3.0 (GPL-3.0)** — see [LICENSE](LICENSE).

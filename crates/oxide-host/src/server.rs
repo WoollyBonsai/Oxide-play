@@ -126,12 +126,29 @@ async fn handle_connection(
         .unwrap_or(VideoCodec::H264);
     let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
 
-    let mut capturer = create_video_capturer(
+    let mut capturer = match create_video_capturer(
         cfg.display_idx,
         cfg.target_fps,
         cfg.max_bitrate_kbps,
         cfg.test_pattern,
-    )?;
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            error!(error = %err, "failed to initialize host video capturer");
+            let _ = write_control_msg(
+                &mut send,
+                &ControlMessage::SessionReject {
+                    reason: format!("host capture/encoder init failed: {err}"),
+                },
+            )
+            .await;
+            let _ = send.finish();
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_millis(250), send.stopped()).await;
+            conn.close(2u32.into(), b"capture_error");
+            return Err(err);
+        }
+    };
     let width = capturer.width();
     let height = capturer.height();
 
