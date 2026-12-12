@@ -44,6 +44,17 @@ The `bin/` folder contains standalone 64-bit Windows binaries (`oxide-host.exe` 
 - **Virtual Gamepads (`--test-gamepad`)**: Install the [Nefarius ViGEmBus driver](https://github.com/nefarius/ViGEmBus/releases) on the Windows host. *(Screen capture, H.264 encoding, mouse, and keyboard work without ViGEmBus.)*
 - **Optional Video Playback**: [VLC](https://www.videolan.org/) or `ffplay` (FFmpeg) to play back `test_capture.h264`.
 
+### Live Interactive Windowed Player (`--play`)
+From Linux (or another Windows PC) against a running Windows host (`oxide-host.exe`):
+```bash
+cargo run --release -p oxide-client -- \
+  --host <WINDOWS_IP> --port 48010 \
+  --user woolly --password oxide123 \
+  --insecure-tofu --play
+```
+- Press **`F8`** anytime to toggle **FPS Relative Mouse Lock** vs normal desktop cursor.
+- Any plugged-in physical gamepad (`gilrs`) is automatically mapped to a virtual Xbox 360 controller on Windows (with rumble feedback).
+
 ### One-Click Localhost Test (Single Windows PC)
 1. Clone or download ZIP of `https://github.com/WoollyBonsai/Oxide-play`.
 2. Open `bin\` and double-click **`5_all_in_one_localhost_test.bat`**.

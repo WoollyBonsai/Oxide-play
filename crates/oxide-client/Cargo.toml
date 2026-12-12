@@ -9,8 +9,12 @@ description = "Cross-platform remote gaming client for Oxide-play."
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+gilrs = "0.11"
+openh264 = "0.9"
 oxide-protocol = { path = "../oxide-protocol" }
 quinn.workspace = true
+softbuffer = "0.4"
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+winit = "0.30"

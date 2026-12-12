@@ -1,4 +1,8 @@
-//! Oxide-play cross-platform client CLI (QUIC auth, latency probe, H.264 stream dump & gamepad test).
+//! Oxide-play cross-platform client (interactive `--play` window & CLI stream probe).
+
+mod decoder;
+mod input_map;
+mod player;
 
 use clap::Parser;
 use oxide_protocol::{
@@ -39,21 +43,28 @@ struct Args {
     #[arg(long)]
     insecure_tofu: bool,
 
-    /// Seconds to receive and verify incoming video frames (0 to skip stream test).
+    /// Launch interactive live windowed player (H.264 decode + mouse/keyboard/gamepad).
+    #[arg(long)]
+    play: bool,
+
+    /// Start --play with cursor locked in FPS relative mouse mode (toggle anytime with F8).
+    #[arg(long)]
+    lock_mouse: bool,
+
+    /// Seconds to receive and verify incoming video frames in headless CLI mode (0 to skip).
     #[arg(long, default_value_t = 1)]
     stream_seconds: u64,
 
-    /// Optional path to write raw reassembled Annex-B H.264 frames (playable with ffplay).
+    /// Optional path to write raw reassembled Annex-B H.264 frames in CLI mode.
     #[arg(long)]
     dump_h264: Option<PathBuf>,
 
-    /// Plug in a virtual Xbox 360 gamepad and send test stick/button pulses during streaming.
+    /// Plug in a virtual Xbox 360 gamepad and send test stick/button pulses in CLI mode.
     #[arg(long)]
     test_gamepad: bool,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
     let args = Args::parse();
 
@@ -67,10 +78,36 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
-    let target_addr: SocketAddr = tokio::net::lookup_host((args.host.as_str(), args.port))
+    if args.play {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let (endpoint, conn) = rt.block_on(connect_quic(&args.host, args.port, expected_fp))?;
+        drop(rt);
+        return player::run_live_player(
+            endpoint,
+            conn,
+            args.user,
+            args.password,
+            args.lock_mouse,
+        );
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(run_cli_probe(args, expected_fp))
+}
+
+async fn connect_quic(
+    host: &str,
+    port: u16,
+    expected_fp: Option<[u8; 32]>,
+) -> anyhow::Result<(quinn::Endpoint, quinn::Connection)> {
+    let target_addr: SocketAddr = tokio::net::lookup_host((host, port))
         .await?
         .next()
-        .ok_or_else(|| anyhow::anyhow!("could not resolve {}:{}", args.host, args.port))?;
+        .ok_or_else(|| anyhow::anyhow!("could not resolve {host}:{port}"))?;
 
     let local_bind = if target_addr.is_ipv6() {
         SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
@@ -81,6 +118,11 @@ async fn main() -> anyhow::Result<()> {
     let endpoint = bind_client_endpoint(local_bind, expected_fp)?;
     info!(%target_addr, "connecting over single-port QUIC");
     let conn = endpoint.connect(target_addr, "localhost")?.await?;
+    Ok((endpoint, conn))
+}
+
+async fn run_cli_probe(args: Args, expected_fp: Option<[u8; 32]>) -> anyhow::Result<()> {
+    let (endpoint, conn) = connect_quic(&args.host, args.port, expected_fp).await?;
     let (mut send, mut recv) = conn.open_bi().await?;
 
     write_control_msg(
