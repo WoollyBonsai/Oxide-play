@@ -215,19 +215,55 @@ async fn handle_connection(
         }
     });
 
+    let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::channel::<ControlMessage>(64);
+    let ctrl_writer_task = tokio::spawn(async move {
+        while let Some(msg) = ctrl_rx.recv().await {
+            if write_control_msg(&mut send, &msg).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let stop_rumble = Arc::clone(&stop_flag);
+    let backend_rumble = Arc::clone(&backend);
+    let ctrl_tx_rumble = ctrl_tx.clone();
+    let rumble_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_millis(16));
+        while !stop_rumble.load(Ordering::Relaxed) {
+            interval.tick().await;
+            for (slot, large_motor, small_motor) in backend_rumble.poll_rumble() {
+                if ctrl_tx_rumble
+                    .send(ControlMessage::GamepadRumble {
+                        slot,
+                        large_motor,
+                        small_motor,
+                    })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }
+    });
+
     while let Ok(msg) = read_control_msg(&mut recv).await {
         match msg {
             ControlMessage::Ping(ts) => {
-                write_control_msg(&mut send, &ControlMessage::Pong(ts)).await?;
+                let _ = ctrl_tx.send(ControlMessage::Pong(ts)).await;
             }
             ControlMessage::RequestIdr => {
                 idr_flag.store(true, Ordering::Relaxed);
             }
             ControlMessage::GamepadConnect { slot, kind } => {
-                backend.connect_gamepad(slot, kind)?;
+                if let Err(err) = backend.connect_gamepad(slot, kind) {
+                    warn!(slot, ?kind, error = %err, "failed connecting virtual gamepad");
+                }
             }
             ControlMessage::GamepadDisconnect { slot } => {
-                backend.disconnect_gamepad(slot)?;
+                if let Err(err) = backend.disconnect_gamepad(slot) {
+                    warn!(slot, error = %err, "failed disconnecting virtual gamepad");
+                }
             }
             ControlMessage::SetBitrateKbps(_) => {}
             other => {
@@ -237,6 +273,8 @@ async fn handle_connection(
     }
 
     stop_flag.store(true, Ordering::Relaxed);
+    rumble_task.abort();
+    ctrl_writer_task.abort();
     video_sender_task.abort();
     dgram_task.abort();
     let _ = capture_thread.join();

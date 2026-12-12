@@ -1,6 +1,7 @@
 //! Oxide-play Windows Host CLI entrypoint.
 
 mod config;
+mod input_state;
 mod platform;
 mod server;
 

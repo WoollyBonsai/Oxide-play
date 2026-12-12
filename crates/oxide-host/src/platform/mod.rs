@@ -8,6 +8,8 @@ mod stub;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
+mod windows_gamepad;
+#[cfg(windows)]
 mod windows_video;
 
 #[cfg(not(windows))]
@@ -37,6 +39,7 @@ pub trait PlatformBackend: Send + Sync {
     fn inject_input(&self, input: &InputDatagram) -> anyhow::Result<()>;
     fn connect_gamepad(&self, slot: u8, kind: GamepadKind) -> anyhow::Result<()>;
     fn disconnect_gamepad(&self, slot: u8) -> anyhow::Result<()>;
+    fn poll_rumble(&self) -> Vec<(u8, u8, u8)>;
 }
 
 /// Create the active video capturer (`TestPatternCapturer` on non-Windows or `--test-pattern`).

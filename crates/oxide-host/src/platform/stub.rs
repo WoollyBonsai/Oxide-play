@@ -26,4 +26,8 @@ impl PlatformBackend for StubBackend {
         debug!(slot, "stub backend virtual gamepad disconnect");
         Ok(())
     }
+
+    fn poll_rumble(&self) -> Vec<(u8, u8, u8)> {
+        Vec::new()
+    }
 }
