@@ -38,8 +38,9 @@ enum OutboundPacket {
 }
 
 pub fn run_live_player(
-    endpoint: quinn::Endpoint,
-    conn: quinn::Connection,
+    host: String,
+    port: u16,
+    expected_fp: Option<[u8; 32]>,
     username: String,
     password: String,
     start_locked: bool,
@@ -50,13 +51,14 @@ pub fn run_live_player(
     let latest_frame: Arc<Mutex<Option<DecodedFrame>>> = Arc::new(Mutex::new(None));
     let (out_tx, out_rx) = mpsc::unbounded_channel::<OutboundPacket>();
 
-    // Perform initial handshake synchronously on a temporary Tokio runtime before entering window loop,
-    // then hand the runtime + QUIC tasks off to a dedicated background thread.
+    // Use a single Tokio runtime for both QUIC endpoint creation and the background stream loop;
+    // dropping the creation runtime kills Quinn's UDP socket driver!
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
 
-    let session_info = rt.block_on(async {
+    let (endpoint, conn, send_stream, recv_stream, stream_w, stream_h) = rt.block_on(async {
+        let (endpoint, conn) = crate::connect_quic(&host, port, expected_fp).await?;
         let (mut send, mut recv) = conn.open_bi().await?;
         write_control_msg(
             &mut send,
@@ -92,7 +94,7 @@ pub fn run_live_player(
             } => {
                 info!(session_id, ?codec, width, height, fps, "live stream session accepted");
                 write_control_msg(&mut send, &ControlMessage::RequestIdr).await?;
-                Ok::<_, anyhow::Error>((send, recv, width, height))
+                Ok::<_, anyhow::Error>((endpoint, conn, send, recv, width, height))
             }
             ControlMessage::SessionReject { reason } => {
                 anyhow::bail!("host rejected session: {reason}");
@@ -101,7 +103,6 @@ pub fn run_live_player(
         }
     })?;
 
-    let (send_stream, recv_stream, stream_w, stream_h) = session_info;
     let frame_slot = Arc::clone(&latest_frame);
 
     std::thread::spawn(move || {

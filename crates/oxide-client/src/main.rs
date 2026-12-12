@@ -79,14 +79,10 @@ fn main() -> anyhow::Result<()> {
     };
 
     if args.play {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let (endpoint, conn) = rt.block_on(connect_quic(&args.host, args.port, expected_fp))?;
-        drop(rt);
         return player::run_live_player(
-            endpoint,
-            conn,
+            args.host,
+            args.port,
+            expected_fp,
             args.user,
             args.password,
             args.lock_mouse,
@@ -99,7 +95,7 @@ fn main() -> anyhow::Result<()> {
     rt.block_on(run_cli_probe(args, expected_fp))
 }
 
-async fn connect_quic(
+pub(crate) async fn connect_quic(
     host: &str,
     port: u16,
     expected_fp: Option<[u8; 32]>,
