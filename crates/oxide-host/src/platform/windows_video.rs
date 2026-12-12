@@ -218,6 +218,7 @@ pub struct DxgiMfCapturer {
     gpu_converter: Option<GpuColorConverter>,
     staging: ID3D11Texture2D,
     nv12_buf: Vec<u8>,
+    has_cached_frame: bool,
     encoder: MfH264Encoder,
     started_at: Instant,
     frame_idx: u64,
@@ -301,6 +302,7 @@ impl DxgiMfCapturer {
                 gpu_converter,
                 staging,
                 nv12_buf: vec![0u8; (width as usize * height as usize * 3) / 2],
+                has_cached_frame: false,
                 encoder,
                 started_at: Instant::now(),
                 frame_idx: 0,
@@ -366,7 +368,30 @@ impl VideoCapturer for DxgiMfCapturer {
         let acquire_res = unsafe { dupl.AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource) };
         match acquire_res {
             Ok(()) => {}
-            Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
+            Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                // Desktop had no pixel changes; re-emit cached frame if client requested an IDR
+                // or keep a steady stream alive for smooth decoder pacing.
+                if self.has_cached_frame && self.force_idr {
+                    self.force_idr = false;
+                    let timestamp_hns =
+                        (self.frame_idx as i64) * (10_000_000 / self.target_fps as i64);
+                    let frame_dur_hns = 10_000_000 / self.target_fps as i64;
+                    self.frame_idx += 1;
+                    if let Some((data, is_keyframe)) = self.encoder.encode_nv12_bytes(
+                        &self.nv12_buf,
+                        timestamp_hns,
+                        frame_dur_hns,
+                        true,
+                    )? {
+                        return Ok(Some(EncodedFrame {
+                            is_keyframe,
+                            timestamp_us: self.started_at.elapsed().as_micros() as u64,
+                            data,
+                        }));
+                    }
+                }
+                return Ok(None);
+            }
             Err(err) if err.code() == DXGI_ERROR_ACCESS_LOST => {
                 warn!("DXGI_ERROR_ACCESS_LOST (UAC / fullscreen switch); recreating duplication");
                 self.duplication = None;
@@ -421,6 +446,7 @@ impl VideoCapturer for DxgiMfCapturer {
             };
 
             if let Some((data, is_keyframe)) = encoded {
+                self.has_cached_frame = true;
                 if !self.logged_first_frame {
                     self.logged_first_frame = true;
                     info!(
@@ -474,6 +500,10 @@ impl DxgiMfCapturer {
         }
         self.encoder
             .encode_nv12_bytes(&self.nv12_buf, timestamp_hns, frame_dur_hns, force_kf)
+            .map(|res| {
+                self.has_cached_frame = true;
+                res
+            })
     }
 }
 
@@ -847,10 +877,7 @@ unsafe fn activate_h264_candidates() -> anyhow::Result<Vec<(IMFTransform, String
     let mut result = Vec::new();
     for (flags, is_hardware) in [
         (
-            MFT_ENUM_FLAG_HARDWARE
-                | MFT_ENUM_FLAG_ASYNCMFT
-                | MFT_ENUM_FLAG_SYNCMFT
-                | MFT_ENUM_FLAG_SORTANDFILTER,
+            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
             true,
         ),
         (

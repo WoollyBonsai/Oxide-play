@@ -30,7 +30,7 @@ type host_test_log.txt
 echo ==================================================
 echo.
 if exist test_capture.h264 (
-    for %%A in (test_capture.h264) do echo Capture saved: %%A (%%~zA bytes)
+    for %%A in (test_capture.h264) do echo Capture saved: %%A - %%~zA bytes
 ) else (
     echo Capture file test_capture.h264 was NOT created.
 )

@@ -170,11 +170,13 @@ async fn main() -> anyhow::Result<()> {
         let mut bytes_total = 0u64;
         let mut fec_recovered = 0usize;
         let mut gp_seq = 1u32;
+        let mut last_gp_sent = Instant::now() - Duration::from_millis(100);
         let stream_start = Instant::now();
         let deadline = stream_start + Duration::from_secs(args.stream_seconds);
 
         while Instant::now() < deadline {
-            if args.test_gamepad && frames % 10 == 0 {
+            if args.test_gamepad && last_gp_sent.elapsed() >= Duration::from_millis(100) {
+                last_gp_sent = Instant::now();
                 let active = (gp_seq % 2) == 1;
                 let gp_pkt = encode_input_datagram(&InputDatagram::GamepadState {
                     seq: gp_seq,

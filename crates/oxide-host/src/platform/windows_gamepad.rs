@@ -1,6 +1,5 @@
 //! Virtual Xbox 360 and DualShock 4 gamepad emulation via ViGEmBus (`vigem-rust`).
 
-use anyhow::Context;
 use oxide_protocol::GamepadKind;
 use std::sync::{Arc, Mutex};
 use tracing::{info, warn};
@@ -33,6 +32,7 @@ enum VirtualPad {
 /// Manages up to 4 virtual controllers plugged into the Windows ViGEmBus driver.
 pub struct VigemGamepadManager {
     client: Option<Arc<Client>>,
+    unavailable_logged: bool,
     slots: [Option<VirtualPad>; MAX_GAMEPAD_SLOTS],
 }
 
@@ -40,20 +40,31 @@ impl Default for VigemGamepadManager {
     fn default() -> Self {
         Self {
             client: None,
+            unavailable_logged: false,
             slots: [None, None, None, None],
         }
     }
 }
 
 impl VigemGamepadManager {
-    fn ensure_client(&mut self) -> anyhow::Result<&Arc<Client>> {
-        if self.client.is_none() {
-            let client = Client::connect().context(
-                "failed to connect to ViGEmBus driver (install Nefarius ViGEmBus on Windows to enable virtual gamepads)",
-            )?;
-            self.client = Some(Arc::new(client));
+    fn ensure_client(&mut self) -> anyhow::Result<Option<&Arc<Client>>> {
+        if self.unavailable_logged {
+            return Ok(None);
         }
-        Ok(self.client.as_ref().unwrap())
+        if self.client.is_none() {
+            match Client::connect() {
+                Ok(client) => self.client = Some(Arc::new(client)),
+                Err(err) => {
+                    self.unavailable_logged = true;
+                    warn!(
+                        error = %err,
+                        "ViGEmBus driver not detected; ignoring virtual gamepad events (install Nefarius ViGEmBus on Windows to enable Xbox 360 / DS4 emulation)"
+                    );
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(self.client.as_ref())
     }
 
     pub fn connect(&mut self, slot: u8, kind: GamepadKind) -> anyhow::Result<()> {
@@ -63,7 +74,10 @@ impl VigemGamepadManager {
         // Unplug any existing pad on this slot first.
         self.slots[idx] = None;
 
-        let client = Arc::clone(self.ensure_client()?);
+        let Some(client_ref) = self.ensure_client()? else {
+            return Ok(());
+        };
+        let client = Arc::clone(client_ref);
         let pad = match kind {
             GamepadKind::Xbox360 => {
                 let handle = client.new_x360_target().plug()?.wait_for_ready()?;
