@@ -1,12 +1,14 @@
-//! Oxide-play cross-platform client CLI (QUIC auth, latency probe, and live video stream check).
+//! Oxide-play cross-platform client CLI (QUIC auth, latency probe, H.264 stream dump & gamepad test).
 
 use clap::Parser;
 use oxide_protocol::{
     bind_client_endpoint, encode_input_datagram, parse_fingerprint_hex, read_control_msg,
-    write_control_msg, ControlMessage, FrameReassembler, InputDatagram, VideoCodec, DEFAULT_PORT,
-    PROTOCOL_VERSION,
+    write_control_msg, ControlMessage, FrameReassembler, GamepadKind, InputDatagram, VideoCodec,
+    DEFAULT_PORT, PROTOCOL_VERSION,
 };
+use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tracing::info;
 
@@ -40,6 +42,14 @@ struct Args {
     /// Seconds to receive and verify incoming video frames (0 to skip stream test).
     #[arg(long, default_value_t = 1)]
     stream_seconds: u64,
+
+    /// Optional path to write raw reassembled Annex-B H.264 frames (playable with ffplay).
+    #[arg(long)]
+    dump_h264: Option<PathBuf>,
+
+    /// Plug in a virtual Xbox 360 gamepad and send test stick/button pulses during streaming.
+    #[arg(long)]
+    test_gamepad: bool,
 }
 
 #[tokio::main]
@@ -135,17 +145,52 @@ async fn main() -> anyhow::Result<()> {
     })?;
     conn.send_datagram(probe)?;
 
+    if args.test_gamepad {
+        write_control_msg(
+            &mut send,
+            &ControlMessage::GamepadConnect {
+                slot: 0,
+                kind: GamepadKind::Xbox360,
+            },
+        )
+        .await?;
+        println!("Requested virtual Xbox 360 gamepad connect on slot 0");
+    }
+
     if args.stream_seconds > 0 {
+        let mut h264_file = match &args.dump_h264 {
+            Some(path) => Some(std::fs::File::create(path)?),
+            None => None,
+        };
+
         write_control_msg(&mut send, &ControlMessage::RequestIdr).await?;
         let mut reassembler = FrameReassembler::default();
         let mut frames = 0u64;
         let mut keyframes = 0u64;
         let mut bytes_total = 0u64;
         let mut fec_recovered = 0usize;
+        let mut gp_seq = 1u32;
         let stream_start = Instant::now();
         let deadline = stream_start + Duration::from_secs(args.stream_seconds);
 
         while Instant::now() < deadline {
+            if args.test_gamepad && frames % 10 == 0 {
+                let active = (gp_seq % 2) == 1;
+                let gp_pkt = encode_input_datagram(&InputDatagram::GamepadState {
+                    seq: gp_seq,
+                    slot: 0,
+                    buttons: if active { 0x1000 } else { 0 }, // A button
+                    left_x: if active { 16000 } else { 0 },
+                    left_y: 0,
+                    right_x: 0,
+                    right_y: 0,
+                    left_trigger: if active { 200 } else { 0 },
+                    right_trigger: 0,
+                })?;
+                let _ = conn.send_datagram(gp_pkt);
+                gp_seq += 1;
+            }
+
             let remaining = deadline.saturating_duration_since(Instant::now());
             match tokio::time::timeout(remaining, conn.read_datagram()).await {
                 Ok(Ok(raw)) => {
@@ -156,6 +201,9 @@ async fn main() -> anyhow::Result<()> {
                         }
                         bytes_total += frame.data.len() as u64;
                         fec_recovered += frame.recovered_shards;
+                        if let Some(f) = h264_file.as_mut() {
+                            f.write_all(&frame.data)?;
+                        }
                     }
                 }
                 Ok(Err(_)) => break,
@@ -169,6 +217,13 @@ async fn main() -> anyhow::Result<()> {
         println!(
             "Streamed {frames} frames ({keyframes} keyframes, {fps:.1} fps, {mbps:.2} Mbps, {fec_recovered} FEC recoveries)"
         );
+        if let Some(path) = &args.dump_h264 {
+            println!("Saved H.264 stream to {}", path.display());
+        }
+    }
+
+    if args.test_gamepad {
+        let _ = write_control_msg(&mut send, &ControlMessage::GamepadDisconnect { slot: 0 }).await;
     }
 
     conn.close(0u32.into(), b"bye");

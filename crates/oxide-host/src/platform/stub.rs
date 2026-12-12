@@ -1,11 +1,15 @@
 //! Non-Windows stub backend used for Linux protocol testing and CI checks.
 
 use super::PlatformBackend;
+use crate::input_state::SessionInputFilter;
 use oxide_protocol::{GamepadKind, InputDatagram};
+use std::sync::Mutex;
 use tracing::debug;
 
 #[derive(Debug, Default)]
-pub struct StubBackend;
+pub struct StubBackend {
+    filter: Mutex<SessionInputFilter>,
+}
 
 impl PlatformBackend for StubBackend {
     fn backend_name(&self) -> &'static str {
@@ -13,7 +17,18 @@ impl PlatformBackend for StubBackend {
     }
 
     fn inject_input(&self, input: &InputDatagram) -> anyhow::Result<()> {
-        debug!(?input, "stub backend received input datagram");
+        let mut filter = self.filter.lock().unwrap();
+        if !filter.should_accept(input) {
+            return Ok(());
+        }
+        match input {
+            InputDatagram::MouseRelative { buttons_mask, .. }
+            | InputDatagram::MouseAbsolute { buttons_mask, .. } => {
+                let _ = filter.update_mouse_buttons(*buttons_mask);
+            }
+            _ => {}
+        }
+        debug!(?input, "stub backend accepted input datagram");
         Ok(())
     }
 
