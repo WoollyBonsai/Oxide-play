@@ -1,0 +1,13 @@
+[package]
+name = "oxide-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Wire protocol and message definitions for Oxide-play single-port QUIC gaming stream."
+
+[dependencies]
+anyhow.workspace = true
+bincode.workspace = true
+bytes.workspace = true
+serde.workspace = true
