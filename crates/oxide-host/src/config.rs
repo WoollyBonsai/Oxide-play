@@ -11,8 +11,12 @@ use std::path::Path;
 pub struct HostConfig {
     pub bind_ip: IpAddr,
     pub port: u16,
+    #[serde(default)]
+    pub display_idx: u32,
     pub target_fps: u32,
     pub max_bitrate_kbps: u32,
+    #[serde(default)]
+    pub test_pattern: bool,
     pub users: UserStore,
 }
 
@@ -21,8 +25,10 @@ impl Default for HostConfig {
         Self {
             bind_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             port: DEFAULT_PORT,
+            display_idx: 0,
             target_fps: 60,
             max_bitrate_kbps: 25_000,
+            test_pattern: false,
             users: UserStore::default(),
         }
     }

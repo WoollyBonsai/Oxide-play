@@ -39,6 +39,22 @@ struct Args {
     /// Password for --add-user.
     #[arg(long)]
     password: Option<String>,
+
+    /// Display monitor index to capture on Windows (default 0).
+    #[arg(long)]
+    display: Option<u32>,
+
+    /// Target capture FPS (overrides config target_fps).
+    #[arg(long)]
+    fps: Option<u32>,
+
+    /// Target video bitrate in kbps (overrides config max_bitrate_kbps).
+    #[arg(long)]
+    bitrate_kbps: Option<u32>,
+
+    /// Stream synthetic test pattern frames instead of DXGI desktop capture.
+    #[arg(long)]
+    test_pattern: bool,
 }
 
 #[tokio::main]
@@ -70,6 +86,18 @@ async fn main() -> anyhow::Result<()> {
     }
     if let Some(port) = args.port {
         cfg.port = port;
+    }
+    if let Some(display) = args.display {
+        cfg.display_idx = display;
+    }
+    if let Some(fps) = args.fps {
+        cfg.target_fps = fps;
+    }
+    if let Some(bitrate) = args.bitrate_kbps {
+        cfg.max_bitrate_kbps = bitrate;
+    }
+    if args.test_pattern {
+        cfg.test_pattern = true;
     }
 
     server::run_host(cfg).await

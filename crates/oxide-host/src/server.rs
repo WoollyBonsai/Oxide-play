@@ -1,12 +1,13 @@
-//! Single-port QUIC gaming host server and per-session handler.
+//! Single-port QUIC gaming host server and per-session capture/input pipelines.
 
 use crate::config::HostConfig;
-use crate::platform::{HostBackend, PlatformBackend};
+use crate::platform::{create_video_capturer, EncodedFrame, HostBackend, PlatformBackend};
 use oxide_protocol::{
     build_server_config, decode_input_datagram, generate_nonce, generate_self_signed,
-    read_control_msg, write_control_msg, ControlMessage, UserStore, VideoCodec, PROTOCOL_VERSION,
+    packetize_video_frame, read_control_msg, write_control_msg, ControlMessage, UserStore,
+    VideoCodec, DEFAULT_FEC_GROUP_SIZE, DEFAULT_SHARD_SIZE, PROTOCOL_VERSION,
 };
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tracing::{error, info, warn};
 
@@ -87,9 +88,7 @@ async fn handle_connection(
             }
             (client_name, supported_codecs)
         }
-        other => {
-            anyhow::bail!("expected ClientHello, got {other:?}");
-        }
+        other => anyhow::bail!("expected ClientHello, got {other:?}"),
     };
 
     let nonce = generate_nonce()?;
@@ -127,18 +126,79 @@ async fn handle_connection(
         .unwrap_or(VideoCodec::H264);
     let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
 
+    let mut capturer = create_video_capturer(
+        cfg.display_idx,
+        cfg.target_fps,
+        cfg.max_bitrate_kbps,
+        cfg.test_pattern,
+    )?;
+    let width = capturer.width();
+    let height = capturer.height();
+
     write_control_msg(
         &mut send,
         &ControlMessage::SessionAccept {
             session_id,
             codec,
-            width: 1920,
-            height: 1080,
+            width,
+            height,
             fps: cfg.target_fps,
         },
     )
     .await?;
-    info!(%peer, %username, %client_name, session_id, ?codec, "session authenticated");
+    info!(%peer, %username, %client_name, session_id, ?codec, width, height, "session authenticated");
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let idr_flag = Arc::new(AtomicBool::new(false));
+    let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<EncodedFrame>(2);
+
+    let stop_cap = Arc::clone(&stop_flag);
+    let idr_cap = Arc::clone(&idr_flag);
+    let capture_thread = std::thread::spawn(move || {
+        while !stop_cap.load(Ordering::Relaxed) {
+            if idr_cap.swap(false, Ordering::Relaxed) {
+                capturer.request_idr();
+            }
+            match capturer.next_frame(16) {
+                Ok(Some(frame)) => {
+                    // Drop oldest/excess frame if QUIC sender is congested to avoid latency buildup.
+                    if frame_tx.try_send(frame).is_err() && frame_tx.is_closed() {
+                        break;
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    warn!(error = %err, "video capture iteration error");
+                    std::thread::sleep(std::time::Duration::from_millis(16));
+                }
+            }
+        }
+    });
+
+    let conn_video = conn.clone();
+    let video_sender_task = tokio::spawn(async move {
+        let mut frame_id = 1u32;
+        while let Some(frame) = frame_rx.recv().await {
+            match packetize_video_frame(
+                frame_id,
+                frame.timestamp_us,
+                frame.is_keyframe,
+                &frame.data,
+                DEFAULT_SHARD_SIZE,
+                DEFAULT_FEC_GROUP_SIZE,
+            ) {
+                Ok(slices) => {
+                    for slice in slices {
+                        if conn_video.send_datagram(slice).is_err() {
+                            return;
+                        }
+                    }
+                    frame_id = frame_id.wrapping_add(1);
+                }
+                Err(err) => warn!(error = %err, "failed packetizing video frame"),
+            }
+        }
+    });
 
     let conn_dgram = conn.clone();
     let backend_dgram = Arc::clone(&backend);
@@ -160,20 +220,26 @@ async fn handle_connection(
             ControlMessage::Ping(ts) => {
                 write_control_msg(&mut send, &ControlMessage::Pong(ts)).await?;
             }
+            ControlMessage::RequestIdr => {
+                idr_flag.store(true, Ordering::Relaxed);
+            }
             ControlMessage::GamepadConnect { slot, kind } => {
                 backend.connect_gamepad(slot, kind)?;
             }
             ControlMessage::GamepadDisconnect { slot } => {
                 backend.disconnect_gamepad(slot)?;
             }
-            ControlMessage::RequestIdr | ControlMessage::SetBitrateKbps(_) => {}
+            ControlMessage::SetBitrateKbps(_) => {}
             other => {
                 info!(session_id, ?other, "received control message");
             }
         }
     }
 
+    stop_flag.store(true, Ordering::Relaxed);
+    video_sender_task.abort();
     dgram_task.abort();
+    let _ = capture_thread.join();
     info!(%peer, session_id, "session closed");
     Ok(())
 }

@@ -1,12 +1,13 @@
-//! Oxide-play cross-platform client CLI (Phase 1 QUIC handshake & latency probe).
+//! Oxide-play cross-platform client CLI (QUIC auth, latency probe, and live video stream check).
 
 use clap::Parser;
 use oxide_protocol::{
     bind_client_endpoint, encode_input_datagram, parse_fingerprint_hex, read_control_msg,
-    write_control_msg, ControlMessage, InputDatagram, VideoCodec, DEFAULT_PORT, PROTOCOL_VERSION,
+    write_control_msg, ControlMessage, FrameReassembler, InputDatagram, VideoCodec, DEFAULT_PORT,
+    PROTOCOL_VERSION,
 };
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tracing::info;
 
 #[derive(Debug, Parser)]
@@ -35,6 +36,10 @@ struct Args {
     /// Allow connecting without verifying the host TLS fingerprint (TOFU/dev only).
     #[arg(long)]
     insecure_tofu: bool,
+
+    /// Seconds to receive and verify incoming video frames (0 to skip stream test).
+    #[arg(long, default_value_t = 1)]
+    stream_seconds: u64,
 }
 
 #[tokio::main]
@@ -113,7 +118,6 @@ async fn main() -> anyhow::Result<()> {
         other => anyhow::bail!("unexpected response: {other:?}"),
     }
 
-    // Measure round-trip latency and test sending an unreliable input datagram.
     let started = Instant::now();
     write_control_msg(&mut send, &ControlMessage::Ping(1)).await?;
     if let ControlMessage::Pong(1) = read_control_msg(&mut recv).await? {
@@ -130,7 +134,42 @@ async fn main() -> anyhow::Result<()> {
         buttons_mask: 0,
     })?;
     conn.send_datagram(probe)?;
-    println!("Input datagram sent cleanly.");
+
+    if args.stream_seconds > 0 {
+        write_control_msg(&mut send, &ControlMessage::RequestIdr).await?;
+        let mut reassembler = FrameReassembler::default();
+        let mut frames = 0u64;
+        let mut keyframes = 0u64;
+        let mut bytes_total = 0u64;
+        let mut fec_recovered = 0usize;
+        let stream_start = Instant::now();
+        let deadline = stream_start + Duration::from_secs(args.stream_seconds);
+
+        while Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(remaining, conn.read_datagram()).await {
+                Ok(Ok(raw)) => {
+                    if let Ok(Some(frame)) = reassembler.push_datagram(&raw) {
+                        frames += 1;
+                        if frame.is_keyframe {
+                            keyframes += 1;
+                        }
+                        bytes_total += frame.data.len() as u64;
+                        fec_recovered += frame.recovered_shards;
+                    }
+                }
+                Ok(Err(_)) => break,
+                Err(_) => break,
+            }
+        }
+
+        let elapsed = stream_start.elapsed().as_secs_f64().max(0.001);
+        let fps = frames as f64 / elapsed;
+        let mbps = (bytes_total as f64 * 8.0) / (elapsed * 1_000_000.0);
+        println!(
+            "Streamed {frames} frames ({keyframes} keyframes, {fps:.1} fps, {mbps:.2} Mbps, {fec_recovered} FEC recoveries)"
+        );
+    }
 
     conn.close(0u32.into(), b"bye");
     endpoint.wait_idle().await;
