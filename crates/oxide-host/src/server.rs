@@ -1,0 +1,179 @@
+//! Single-port QUIC gaming host server and per-session handler.
+
+use crate::config::HostConfig;
+use crate::platform::{HostBackend, PlatformBackend};
+use oxide_protocol::{
+    build_server_config, decode_input_datagram, generate_nonce, generate_self_signed,
+    read_control_msg, write_control_msg, ControlMessage, UserStore, VideoCodec, PROTOCOL_VERSION,
+};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use tracing::{error, info, warn};
+
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Run the single-port QUIC host listener until interrupted.
+pub async fn run_host(config: HostConfig) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !config.users.is_empty(),
+        "no host users configured; add one first with: oxide-host --add-user <username> --password <password>"
+    );
+
+    let mut sans = vec!["localhost".to_string(), config.bind_ip.to_string()];
+    if config.bind_ip.is_unspecified() {
+        sans.push("127.0.0.1".to_string());
+    }
+    let identity = generate_self_signed(sans)?;
+    let fingerprint = identity.fingerprint_hex();
+    let server_cfg = build_server_config(&identity)?;
+    let endpoint = quinn::Endpoint::server(server_cfg, config.socket_addr())?;
+
+    let backend: Arc<dyn PlatformBackend> = Arc::new(HostBackend::default());
+    let users = Arc::new(config.users.clone());
+
+    info!(
+        listen = %endpoint.local_addr()?,
+        backend = backend.backend_name(),
+        fingerprint = %fingerprint,
+        "Oxide-play host listening on single UDP port"
+    );
+    println!("Oxide-play host listening on udp://{}", endpoint.local_addr()?);
+    println!("TLS SHA-256 fingerprint: {fingerprint}");
+
+    while let Some(incoming) = endpoint.accept().await {
+        let users = Arc::clone(&users);
+        let backend = Arc::clone(&backend);
+        let cfg = config.clone();
+        tokio::spawn(async move {
+            if let Err(err) = handle_connection(incoming, users, backend, cfg).await {
+                warn!(error = %err, "client session ended with error");
+            }
+        });
+    }
+
+    Ok(())
+}
+
+async fn handle_connection(
+    incoming: quinn::Incoming,
+    users: Arc<UserStore>,
+    backend: Arc<dyn PlatformBackend>,
+    cfg: HostConfig,
+) -> anyhow::Result<()> {
+    let conn = incoming.await?;
+    let peer = conn.remote_address();
+    info!(%peer, "QUIC connection established");
+
+    let (mut send, mut recv) = conn.accept_bi().await?;
+    let hello = read_control_msg(&mut recv).await?;
+    let (client_name, codecs) = match hello {
+        ControlMessage::ClientHello {
+            protocol_version,
+            client_name,
+            supported_codecs,
+            ..
+        } => {
+            if protocol_version != PROTOCOL_VERSION {
+                write_control_msg(
+                    &mut send,
+                    &ControlMessage::SessionReject {
+                        reason: format!(
+                            "protocol version mismatch (server={PROTOCOL_VERSION}, client={protocol_version})"
+                        ),
+                    },
+                )
+                .await?;
+                return Ok(());
+            }
+            (client_name, supported_codecs)
+        }
+        other => {
+            anyhow::bail!("expected ClientHello, got {other:?}");
+        }
+    };
+
+    let nonce = generate_nonce()?;
+    write_control_msg(&mut send, &ControlMessage::AuthChallenge { nonce }).await?;
+
+    let (username, password) = match read_control_msg(&mut recv).await? {
+        ControlMessage::AuthResponse { username, password } => (username, password),
+        other => anyhow::bail!("expected AuthResponse, got {other:?}"),
+    };
+
+    let users_for_verify = Arc::clone(&users);
+    let user_clone = username.clone();
+    let authenticated =
+        tokio::task::spawn_blocking(move || users_for_verify.verify_user(&user_clone, &password))
+            .await?;
+
+    if !authenticated {
+        warn!(%peer, %username, %client_name, "authentication failed");
+        write_control_msg(
+            &mut send,
+            &ControlMessage::SessionReject {
+                reason: "invalid username or password".into(),
+            },
+        )
+        .await?;
+        let _ = send.finish();
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(250), send.stopped()).await;
+        conn.close(1u32.into(), b"unauthorized");
+        return Ok(());
+    }
+
+    let codec = codecs
+        .into_iter()
+        .find(|c| matches!(c, VideoCodec::H264 | VideoCodec::Hevc))
+        .unwrap_or(VideoCodec::H264);
+    let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+
+    write_control_msg(
+        &mut send,
+        &ControlMessage::SessionAccept {
+            session_id,
+            codec,
+            width: 1920,
+            height: 1080,
+            fps: cfg.target_fps,
+        },
+    )
+    .await?;
+    info!(%peer, %username, %client_name, session_id, ?codec, "session authenticated");
+
+    let conn_dgram = conn.clone();
+    let backend_dgram = Arc::clone(&backend);
+    let dgram_task = tokio::spawn(async move {
+        while let Ok(raw) = conn_dgram.read_datagram().await {
+            match decode_input_datagram(&raw) {
+                Ok(input) => {
+                    if let Err(err) = backend_dgram.inject_input(&input) {
+                        error!(error = %err, "failed injecting input");
+                    }
+                }
+                Err(err) => warn!(error = %err, "ignoring malformed input datagram"),
+            }
+        }
+    });
+
+    while let Ok(msg) = read_control_msg(&mut recv).await {
+        match msg {
+            ControlMessage::Ping(ts) => {
+                write_control_msg(&mut send, &ControlMessage::Pong(ts)).await?;
+            }
+            ControlMessage::GamepadConnect { slot, kind } => {
+                backend.connect_gamepad(slot, kind)?;
+            }
+            ControlMessage::GamepadDisconnect { slot } => {
+                backend.disconnect_gamepad(slot)?;
+            }
+            ControlMessage::RequestIdr | ControlMessage::SetBitrateKbps(_) => {}
+            other => {
+                info!(session_id, ?other, "received control message");
+            }
+        }
+    }
+
+    dgram_task.abort();
+    info!(%peer, session_id, "session closed");
+    Ok(())
+}
