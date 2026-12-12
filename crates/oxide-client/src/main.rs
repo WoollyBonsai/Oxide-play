@@ -1,24 +1,35 @@
-//! Oxide-play cross-platform client (interactive `--play` window & CLI stream probe).
+//! Oxide-play cross-platform client (interactive `--play` window, LAN discovery & CLI probe).
 
+mod audio;
 mod decoder;
 mod input_map;
 mod player;
 
 use clap::Parser;
 use oxide_protocol::{
-    bind_client_endpoint, encode_input_datagram, parse_fingerprint_hex, read_control_msg,
-    write_control_msg, ControlMessage, FrameReassembler, GamepadKind, InputDatagram, VideoCodec,
-    DEFAULT_PORT, PROTOCOL_VERSION,
+    bind_client_endpoint, decode_audio_datagram, decode_discovery_msg, encode_discovery_msg,
+    encode_input_datagram, parse_fingerprint_hex, read_control_msg, write_control_msg,
+    ControlMessage, DatagramKind, DiscoveryMessage, FrameReassembler, GamepadKind, InputDatagram,
+    VideoCodec, DEFAULT_DISCOVERY_PORT, DEFAULT_PORT, PROTOCOL_VERSION,
 };
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+use tokio::net::UdpSocket;
 use tracing::info;
 
 #[derive(Debug, Parser)]
 #[command(name = "oxide-client", about = "Oxide-play remote gaming client")]
 struct Args {
+    /// Discover Oxide-play hosts on the local network or subnet broadcast address and exit.
+    #[arg(long)]
+    discover: bool,
+
+    /// Broadcast/subnet target for --discover (default 255.255.255.255:48011).
+    #[arg(long, default_value_t = SocketAddr::from(([255, 255, 255, 255], DEFAULT_DISCOVERY_PORT)))]
+    discover_target: SocketAddr,
+
     /// Target host IP or hostname.
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
@@ -28,11 +39,11 @@ struct Args {
     port: u16,
 
     /// Custom username configured on oxide-host.
-    #[arg(long)]
+    #[arg(long, default_value = "")]
     user: String,
 
     /// Custom password configured on oxide-host.
-    #[arg(long)]
+    #[arg(long, default_value = "")]
     password: String,
 
     /// Expected SHA-256 TLS certificate fingerprint from host output (recommended).
@@ -43,7 +54,7 @@ struct Args {
     #[arg(long)]
     insecure_tofu: bool,
 
-    /// Launch interactive live windowed player (H.264 decode + mouse/keyboard/gamepad).
+    /// Launch interactive live windowed player (H.264 decode + audio + mouse/keyboard/gamepad).
     #[arg(long)]
     play: bool,
 
@@ -51,7 +62,11 @@ struct Args {
     #[arg(long)]
     lock_mouse: bool,
 
-    /// Seconds to receive and verify incoming video frames in headless CLI mode (0 to skip).
+    /// Disable audio playback in --play mode.
+    #[arg(long)]
+    no_audio: bool,
+
+    /// Seconds to receive and verify incoming video/audio frames in headless CLI mode (0 to skip).
     #[arg(long, default_value_t = 1)]
     stream_seconds: u64,
 
@@ -67,6 +82,18 @@ struct Args {
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
     let args = Args::parse();
+
+    if args.discover {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        return rt.block_on(run_discovery(args.discover_target));
+    }
+
+    anyhow::ensure!(
+        !args.user.is_empty() && !args.password.is_empty(),
+        "--user and --password are required when connecting to a host (or use --discover)"
+    );
 
     let expected_fp = match (&args.fingerprint, args.insecure_tofu) {
         (Some(hex), _) => Some(parse_fingerprint_hex(hex)?),
@@ -86,6 +113,7 @@ fn main() -> anyhow::Result<()> {
             args.user,
             args.password,
             args.lock_mouse,
+            !args.no_audio,
         );
     }
 
@@ -93,6 +121,44 @@ fn main() -> anyhow::Result<()> {
         .enable_all()
         .build()?;
     rt.block_on(run_cli_probe(args, expected_fp))
+}
+
+async fn run_discovery(target: SocketAddr) -> anyhow::Result<()> {
+    let socket = UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], 0))).await?;
+    socket.set_broadcast(true)?;
+    let probe = encode_discovery_msg(&DiscoveryMessage::Probe)?;
+    socket.send_to(&probe, target).await?;
+
+    println!("Scanning for Oxide-play hosts via {target} ...");
+    let mut found = 0usize;
+    let mut buf = [0u8; 1024];
+    let deadline = Instant::now() + Duration::from_secs(2);
+
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(remaining, socket.recv_from(&mut buf)).await {
+            Ok(Ok((len, peer))) => {
+                if let Ok(DiscoveryMessage::Beacon(beacon)) = decode_discovery_msg(&buf[..len]) {
+                    found += 1;
+                    println!(
+                        "  [{found}] {} -> {}:{} ({}, {} fps) | fingerprint={}",
+                        beacon.host_name,
+                        peer.ip(),
+                        beacon.game_port,
+                        beacon.backend,
+                        beacon.target_fps,
+                        beacon.fingerprint_hex
+                    );
+                }
+            }
+            Ok(Err(_)) | Err(_) => break,
+        }
+    }
+
+    if found == 0 {
+        println!("No hosts responded within 2s.");
+    }
+    Ok(())
 }
 
 pub(crate) async fn connect_quic(
@@ -204,6 +270,7 @@ async fn run_cli_probe(args: Args, expected_fp: Option<[u8; 32]>) -> anyhow::Res
         write_control_msg(&mut send, &ControlMessage::RequestIdr).await?;
         let mut reassembler = FrameReassembler::default();
         let mut frames = 0u64;
+        let mut audio_packets = 0u64;
         let mut keyframes = 0u64;
         let mut bytes_total = 0u64;
         let mut fec_recovered = 0usize;
@@ -219,7 +286,7 @@ async fn run_cli_probe(args: Args, expected_fp: Option<[u8; 32]>) -> anyhow::Res
                 let gp_pkt = encode_input_datagram(&InputDatagram::GamepadState {
                     seq: gp_seq,
                     slot: 0,
-                    buttons: if active { 0x1000 } else { 0 }, // A button
+                    buttons: if active { 0x1000 } else { 0 },
                     left_x: if active { 16000 } else { 0 },
                     left_y: 0,
                     right_x: 0,
@@ -234,6 +301,12 @@ async fn run_cli_probe(args: Args, expected_fp: Option<[u8; 32]>) -> anyhow::Res
             let remaining = deadline.saturating_duration_since(Instant::now());
             match tokio::time::timeout(remaining, conn.read_datagram()).await {
                 Ok(Ok(raw)) => {
+                    if raw.first().copied() == Some(DatagramKind::AudioFrame as u8) {
+                        if decode_audio_datagram(&raw).is_ok() {
+                            audio_packets += 1;
+                        }
+                        continue;
+                    }
                     if let Ok(Some(frame)) = reassembler.push_datagram(&raw) {
                         frames += 1;
                         if frame.is_keyframe {
@@ -255,7 +328,7 @@ async fn run_cli_probe(args: Args, expected_fp: Option<[u8; 32]>) -> anyhow::Res
         let fps = frames as f64 / elapsed;
         let mbps = (bytes_total as f64 * 8.0) / (elapsed * 1_000_000.0);
         println!(
-            "Streamed {frames} frames ({keyframes} keyframes, {fps:.1} fps, {mbps:.2} Mbps, {fec_recovered} FEC recoveries)"
+            "Streamed {frames} video frames ({keyframes} keyframes, {fps:.1} fps, {mbps:.2} Mbps, {fec_recovered} FEC recoveries) + {audio_packets} audio packets"
         );
         if let Some(path) = &args.dump_h264 {
             println!("Saved H.264 stream to {}", path.display());

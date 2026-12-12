@@ -69,6 +69,7 @@ pub enum ControlMessage {
     },
     Ping(u64),
     Pong(u64),
+    ClipboardText(String),
 }
 
 /// Discriminator byte for unreliable QUIC datagrams.

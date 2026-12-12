@@ -1,12 +1,14 @@
 //! Interactive live streaming window (`winit` + `softbuffer` + `OpenH264` + `gilrs`).
 
+use crate::audio::AudioPlayer;
 use crate::decoder::{DecodedFrame, H264FrameDecoder};
 use crate::input_map::{keycode_to_scancode, sample_gamepad};
 use gilrs::ff::{BaseEffect, BaseEffectType, Effect, EffectBuilder, Replay, Ticks};
 use gilrs::{EventType, GamepadId, Gilrs};
 use oxide_protocol::{
-    encode_input_datagram, read_control_msg, write_control_msg, ControlMessage, FrameReassembler,
-    GamepadKind, InputDatagram, VideoCodec, PROTOCOL_VERSION,
+    decode_audio_datagram, encode_input_datagram, read_control_msg, write_control_msg,
+    ControlMessage, DatagramKind, FrameReassembler, GamepadKind, InputDatagram, VideoCodec,
+    PROTOCOL_VERSION,
 };
 use softbuffer::{Context, Surface};
 use std::collections::HashMap;
@@ -21,7 +23,7 @@ use winit::dpi::LogicalSize;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{CursorGrabMode, Window, WindowId};
+use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 /// Events pushed from the async QUIC session task to the window thread.
 #[derive(Debug)]
@@ -44,6 +46,7 @@ pub fn run_live_player(
     username: String,
     password: String,
     start_locked: bool,
+    enable_audio: bool,
 ) -> anyhow::Result<()> {
     let event_loop = EventLoop::<PlayerEvent>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
@@ -103,7 +106,13 @@ pub fn run_live_player(
         }
     })?;
 
+    let (send_stream, recv_stream, stream_w, stream_h) = (send_stream, recv_stream, stream_w, stream_h);
     let frame_slot = Arc::clone(&latest_frame);
+    let audio_player = if enable_audio {
+        AudioPlayer::try_new().map(Arc::new)
+    } else {
+        None
+    };
 
     std::thread::spawn(move || {
         rt.block_on(async move {
@@ -114,6 +123,7 @@ pub fn run_live_player(
                 recv_stream,
                 out_rx,
                 frame_slot,
+                audio_player,
                 proxy,
             )
             .await;
@@ -138,6 +148,7 @@ async fn run_network_loop(
     mut recv_stream: quinn::RecvStream,
     mut out_rx: mpsc::UnboundedReceiver<OutboundPacket>,
     latest_frame: Arc<Mutex<Option<DecodedFrame>>>,
+    audio_player: Option<Arc<AudioPlayer>>,
     proxy: EventLoopProxy<PlayerEvent>,
 ) {
     let conn_send = conn.clone();
@@ -202,9 +213,27 @@ async fn run_network_loop(
     let mut frames_in_window = 0u64;
     let mut bytes_in_window = 0u64;
 
+    let mut last_audio_seq: Option<u32> = None;
+
     loop {
         match conn.read_datagram().await {
             Ok(raw) => {
+                if raw.first().copied() == Some(DatagramKind::AudioFrame as u8) {
+                    if let Some(player) = &audio_player {
+                        if let Ok((_rate, seq, samples)) = decode_audio_datagram(&raw) {
+                            let is_newer = match last_audio_seq {
+                                None => true,
+                                Some(prev) => (seq.wrapping_sub(prev) as i32) > 0,
+                            };
+                            if is_newer {
+                                last_audio_seq = Some(seq);
+                                player.push_48k_stereo(&samples);
+                            }
+                        }
+                    }
+                    continue;
+                }
+
                 if let Ok(Some(frame)) = reassembler.push_datagram(&raw) {
                     if let Some(prev) = last_frame_id {
                         if frame.frame_id > prev.saturating_add(1) && !frame.is_keyframe {
@@ -261,6 +290,7 @@ struct PlayerApp {
     seq: u32,
     buttons_mask: u8,
     mouse_locked: bool,
+    fullscreen: bool,
     start_locked: bool,
     last_fps: f64,
     last_mbps: f64,
@@ -297,6 +327,7 @@ impl PlayerApp {
             seq: 1,
             buttons_mask: 0,
             mouse_locked: false,
+            fullscreen: false,
             start_locked,
             last_fps: 0.0,
             last_mbps: 0.0,
@@ -466,14 +497,26 @@ impl PlayerApp {
     fn update_title(&self) {
         if let Some(window) = &self.window {
             let mode = if self.mouse_locked {
-                "FPS Locked (F8 to unlock)"
+                "FPS Locked (F8: unlock | F11: fullscreen)"
             } else {
-                "Desktop (F8: FPS Lock)"
+                "Desktop (F8: FPS Lock | F11: fullscreen)"
             };
             window.set_title(&format!(
                 "Oxide-play — {}x{} | {:.1} fps | {:.2} Mbps | {mode}",
                 self.stream_w, self.stream_h, self.last_fps, self.last_mbps
             ));
+        }
+    }
+
+    fn toggle_fullscreen(&mut self) {
+        let Some(window) = &self.window else {
+            return;
+        };
+        self.fullscreen = !self.fullscreen;
+        if self.fullscreen {
+            window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+        } else {
+            window.set_fullscreen(None);
         }
     }
 
@@ -588,6 +631,16 @@ impl ApplicationHandler<PlayerEvent> for PlayerApp {
                 if let PhysicalKey::Code(code) = event.physical_key {
                     if code == KeyCode::F8 && event.state == ElementState::Pressed {
                         self.set_mouse_lock(!self.mouse_locked);
+                        return;
+                    }
+                    if code == KeyCode::F9 && event.state == ElementState::Pressed {
+                        let _ = self
+                            .out_tx
+                            .send(OutboundPacket::Control(ControlMessage::RequestIdr));
+                        return;
+                    }
+                    if code == KeyCode::F11 && event.state == ElementState::Pressed {
+                        self.toggle_fullscreen();
                         return;
                     }
                     if let Some((scancode, extended)) = keycode_to_scancode(code) {

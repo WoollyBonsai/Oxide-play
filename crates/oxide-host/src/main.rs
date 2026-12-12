@@ -1,13 +1,14 @@
 //! Oxide-play Windows Host CLI entrypoint.
 
 mod config;
+mod discovery;
 mod input_state;
 mod platform;
 mod server;
 
 use clap::Parser;
 use config::{list_network_interfaces, resolve_interface_ip, HostConfig};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
@@ -56,6 +57,26 @@ struct Args {
     /// Stream synthetic test pattern frames instead of DXGI desktop capture.
     #[arg(long)]
     test_pattern: bool,
+
+    /// Disable WASAPI system audio streaming.
+    #[arg(long)]
+    no_audio: bool,
+
+    /// Stream a synthetic 440Hz test audio tone instead of WASAPI loopback.
+    #[arg(long)]
+    test_audio: bool,
+
+    /// UDP discovery responder port (default 48011).
+    #[arg(long)]
+    discovery_port: Option<u16>,
+
+    /// Optional subnet broadcast destination for periodic beacons (e.g. 192.168.122.255:48011).
+    #[arg(long)]
+    broadcast: Option<SocketAddr>,
+
+    /// Disable LAN discovery responder.
+    #[arg(long)]
+    no_discovery: bool,
 }
 
 #[tokio::main]
@@ -99,6 +120,21 @@ async fn main() -> anyhow::Result<()> {
     }
     if args.test_pattern {
         cfg.test_pattern = true;
+    }
+    if args.no_audio {
+        cfg.audio_enabled = false;
+    }
+    if args.test_audio {
+        cfg.test_audio = true;
+    }
+    if let Some(dp) = args.discovery_port {
+        cfg.discovery_port = dp;
+    }
+    if let Some(bc) = args.broadcast {
+        cfg.broadcast_target = Some(bc);
+    }
+    if args.no_discovery {
+        cfg.discovery_enabled = false;
     }
 
     server::run_host(cfg).await

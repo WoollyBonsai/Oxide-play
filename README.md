@@ -14,9 +14,11 @@
 - **Custom Authentication**: Independent Argon2id-hashed credentials and pairing — no Microsoft Account / Windows Hello / NLA lock-in.
 - **Gaming-First Pipeline**:
   - **Zero-Copy Screen Capture**: DXGI Desktop Duplication (`IDXGIOutputDuplication`).
-  - **Hardware Video Encoding**: D3D11 GPU color conversion + Media Foundation H.264/HEVC (NVENC, AMD AMF, Intel QuickSync) with zero B-frames.
+  - **Hardware Video Encoding**: D3D11 GPU color conversion + Media Foundation H.264/HEVC (NVENC, AMD AMF, Intel QuickSync) with zero B-frames & CPU fallback.
+  - **Low-Latency Audio**: WASAPI loopback capture → 48 kHz stereo IMA-ADPCM datagrams → `cpal` playback.
+  - **LAN / Subnet Discovery**: Built-in UDP beacon (`--discover` / `--broadcast <SUBNET:PORT>`).
   - **Virtual Gamepad Emulation**: Xbox 360 & DualShock 4 emulation via ViGEmBus, including rumble/force-feedback back to the client.
-  - **Low-Latency Input**: Raw relative mouse deltas (FPS mouselook), absolute mouse, hardware scancode keyboard (`SendInput`), and multi-touch (`InjectTouchInput`).
+  - **Low-Latency Input**: Raw relative mouse deltas (`F8` FPS lock), absolute mouse, hardware scancode keyboard (`SendInput`), and multi-touch (`InjectTouchInput`).
 
 ---
 
@@ -45,14 +47,16 @@ The `bin/` folder contains standalone 64-bit Windows binaries (`oxide-host.exe` 
 - **Optional Video Playback**: [VLC](https://www.videolan.org/) or `ffplay` (FFmpeg) to play back `test_capture.h264`.
 
 ### Live Interactive Windowed Player (`--play`)
-From Linux (or another Windows PC) against a running Windows host (`oxide-host.exe`):
+Discover hosts on your LAN (`oxide-client --discover` or `--discover-target 192.168.122.255:48011`), then launch the live player from Linux or Windows:
 ```bash
 cargo run --release -p oxide-client -- \
   --host <WINDOWS_IP> --port 48010 \
   --user woolly --password oxide123 \
   --insecure-tofu --play
 ```
-- Press **`F8`** anytime to toggle **FPS Relative Mouse Lock** vs normal desktop cursor.
+- **`F8`**: Toggle **FPS Relative Mouse Lock** vs normal desktop cursor.
+- **`F9`**: Request instant keyframe (`RequestIdr`).
+- **`F11`**: Toggle borderless fullscreen.
 - Any plugged-in physical gamepad (`gilrs`) is automatically mapped to a virtual Xbox 360 controller on Windows (with rumble feedback).
 
 ### One-Click Localhost Test (Single Windows PC)

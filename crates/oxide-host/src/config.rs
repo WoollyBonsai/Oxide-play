@@ -1,22 +1,40 @@
 //! Host configuration persistence, interface binding helpers, and custom user store.
 
 use anyhow::Context;
-use oxide_protocol::{UserStore, DEFAULT_PORT};
+use oxide_protocol::{UserStore, DEFAULT_DISCOVERY_PORT, DEFAULT_PORT};
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_discovery_port() -> u16 {
+    DEFAULT_DISCOVERY_PORT
+}
 
 /// Persistent host configuration (`oxide-host.toml`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostConfig {
     pub bind_ip: IpAddr,
     pub port: u16,
+    #[serde(default = "default_discovery_port")]
+    pub discovery_port: u16,
+    #[serde(default)]
+    pub broadcast_target: Option<SocketAddr>,
+    #[serde(default = "default_true")]
+    pub discovery_enabled: bool,
     #[serde(default)]
     pub display_idx: u32,
     pub target_fps: u32,
     pub max_bitrate_kbps: u32,
     #[serde(default)]
     pub test_pattern: bool,
+    #[serde(default = "default_true")]
+    pub audio_enabled: bool,
+    #[serde(default)]
+    pub test_audio: bool,
     pub users: UserStore,
 }
 
@@ -25,10 +43,15 @@ impl Default for HostConfig {
         Self {
             bind_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             port: DEFAULT_PORT,
+            discovery_port: DEFAULT_DISCOVERY_PORT,
+            broadcast_target: None,
+            discovery_enabled: true,
             display_idx: 0,
             target_fps: 60,
             max_bitrate_kbps: 25_000,
             test_pattern: false,
+            audio_enabled: true,
+            test_audio: false,
             users: UserStore::default(),
         }
     }

@@ -8,6 +8,8 @@ mod stub;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
+mod windows_audio;
+#[cfg(windows)]
 mod windows_gamepad;
 #[cfg(windows)]
 mod windows_video;
@@ -40,6 +42,79 @@ pub trait PlatformBackend: Send + Sync {
     fn connect_gamepad(&self, slot: u8, kind: GamepadKind) -> anyhow::Result<()>;
     fn disconnect_gamepad(&self, slot: u8) -> anyhow::Result<()>;
     fn poll_rumble(&self) -> Vec<(u8, u8, u8)>;
+}
+
+/// Platform audio loopback capture yielding 10ms (480-frame) 48kHz stereo PCM chunks.
+pub trait AudioCapturer: Send {
+    fn next_chunk_48k_stereo(&mut self, out_pcm: &mut Vec<i16>) -> anyhow::Result<bool>;
+}
+
+/// Create the active audio capturer (WASAPI loopback on Windows, optional test tone on Linux/dev).
+pub fn create_audio_capturer(
+    enabled: bool,
+    test_audio: bool,
+) -> Option<Box<dyn AudioCapturer>> {
+    if !enabled {
+        return None;
+    }
+    if test_audio {
+        return Some(Box::new(TestToneCapturer::new(440.0)));
+    }
+    #[cfg(windows)]
+    {
+        match windows_audio::WasapiLoopbackCapturer::new() {
+            Ok(cap) => Some(Box::new(cap)),
+            Err(err) => {
+                tracing::warn!(error = %err, "WASAPI audio capture unavailable; continuing video-only");
+                None
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Synthetic 440Hz stereo tone generator for cross-platform audio streaming verification.
+pub struct TestToneCapturer {
+    freq_hz: f32,
+    phase: f32,
+    next_tick: Instant,
+}
+
+impl TestToneCapturer {
+    pub fn new(freq_hz: f32) -> Self {
+        Self {
+            freq_hz,
+            phase: 0.0,
+            next_tick: Instant::now(),
+        }
+    }
+}
+
+impl AudioCapturer for TestToneCapturer {
+    fn next_chunk_48k_stereo(&mut self, out_pcm: &mut Vec<i16>) -> anyhow::Result<bool> {
+        let now = Instant::now();
+        if now < self.next_tick {
+            std::thread::sleep((self.next_tick - now).min(Duration::from_millis(10)));
+            if Instant::now() < self.next_tick {
+                return Ok(false);
+            }
+        }
+        self.next_tick = Instant::now() + Duration::from_millis(10);
+
+        out_pcm.clear();
+        out_pcm.reserve(480 * 2);
+        let step = self.freq_hz * std::f32::consts::TAU / 48_000.0;
+        for _ in 0..480 {
+            let s = (self.phase.sin() * 4000.0) as i16;
+            out_pcm.push(s);
+            out_pcm.push(s);
+            self.phase = (self.phase + step) % std::f32::consts::TAU;
+        }
+        Ok(true)
+    }
 }
 
 /// Create the active video capturer (`TestPatternCapturer` on non-Windows or `--test-pattern`).

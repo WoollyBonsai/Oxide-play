@@ -1,12 +1,21 @@
 //! Oxide-play wire protocol, single-port QUIC transport, TLS pinning, and Argon2id auth.
 
+pub mod audio;
 pub mod auth;
+pub mod discovery;
 pub mod messages;
 pub mod tls;
 pub mod transport;
 pub mod video;
 
+pub use audio::{
+    decode_audio_datagram, AudioFrameHeader, StereoAdpcmEncoder, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE,
+};
 pub use auth::{generate_nonce, hash_password, verify_password, UserStore};
+pub use discovery::{
+    decode_discovery_msg, encode_discovery_msg, DiscoveryBeacon, DiscoveryMessage,
+    DEFAULT_DISCOVERY_PORT,
+};
 pub use messages::{
     decode_input_datagram, encode_input_datagram, read_control_msg, write_control_msg,
     ControlMessage, DatagramKind, GamepadKind, InputDatagram, TouchContact, VideoCodec,

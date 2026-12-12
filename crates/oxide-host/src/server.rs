@@ -1,11 +1,15 @@
 //! Single-port QUIC gaming host server and per-session capture/input pipelines.
 
 use crate::config::HostConfig;
-use crate::platform::{create_video_capturer, EncodedFrame, HostBackend, PlatformBackend};
+use crate::discovery::spawn_discovery_responder;
+use crate::platform::{
+    create_audio_capturer, create_video_capturer, EncodedFrame, HostBackend, PlatformBackend,
+};
 use oxide_protocol::{
     build_server_config, decode_input_datagram, generate_nonce, generate_self_signed,
-    packetize_video_frame, read_control_msg, write_control_msg, ControlMessage, UserStore,
-    VideoCodec, DEFAULT_FEC_GROUP_SIZE, DEFAULT_SHARD_SIZE, PROTOCOL_VERSION,
+    packetize_video_frame, read_control_msg, write_control_msg, ControlMessage, DiscoveryBeacon,
+    StereoAdpcmEncoder, UserStore, VideoCodec, AUDIO_SAMPLE_RATE, DEFAULT_FEC_GROUP_SIZE,
+    DEFAULT_SHARD_SIZE, PROTOCOL_VERSION,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -29,16 +33,37 @@ pub async fn run_host(config: HostConfig) -> anyhow::Result<()> {
     let server_cfg = build_server_config(&identity)?;
     let endpoint = quinn::Endpoint::server(server_cfg, config.socket_addr())?;
 
+    let local_addr = endpoint.local_addr()?;
     let backend: Arc<dyn PlatformBackend> = Arc::new(HostBackend::default());
     let users = Arc::new(config.users.clone());
 
+    let _discovery_task = if config.discovery_enabled {
+        let host_name = std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .unwrap_or_else(|_| "Oxide-Host".into());
+        Some(spawn_discovery_responder(
+            config.bind_ip,
+            config.discovery_port,
+            config.broadcast_target,
+            DiscoveryBeacon {
+                host_name,
+                game_port: local_addr.port(),
+                fingerprint_hex: fingerprint.clone(),
+                backend: backend.backend_name().to_string(),
+                target_fps: config.target_fps,
+            },
+        ))
+    } else {
+        None
+    };
+
     info!(
-        listen = %endpoint.local_addr()?,
+        listen = %local_addr,
         backend = backend.backend_name(),
         fingerprint = %fingerprint,
         "Oxide-play host listening on single UDP port"
     );
-    println!("Oxide-play host listening on udp://{}", endpoint.local_addr()?);
+    println!("Oxide-play host listening on udp://{local_addr}");
     println!("TLS SHA-256 fingerprint: {fingerprint}");
 
     while let Some(incoming) = endpoint.accept().await {
@@ -217,6 +242,41 @@ async fn handle_connection(
         }
     });
 
+    let (audio_tx, mut audio_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(8);
+    let stop_audio = Arc::clone(&stop_flag);
+    let audio_thread = create_audio_capturer(cfg.audio_enabled, cfg.test_audio).map(|mut cap| {
+        std::thread::spawn(move || {
+            let mut chunk = Vec::with_capacity(480 * 2);
+            while !stop_audio.load(Ordering::Relaxed) {
+                match cap.next_chunk_48k_stereo(&mut chunk) {
+                    Ok(true) => {
+                        let _ = audio_tx.try_send(chunk.clone());
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        warn!(error = %err, "audio capture error");
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                }
+            }
+        })
+    });
+
+    let conn_audio = conn.clone();
+    let audio_sender_task = tokio::spawn(async move {
+        let mut encoder = StereoAdpcmEncoder::default();
+        while let Some(pcm) = audio_rx.recv().await {
+            match encoder.encode_interleaved_datagram(AUDIO_SAMPLE_RATE, &pcm) {
+                Ok(dgram) => {
+                    if conn_audio.send_datagram(dgram).is_err() {
+                        return;
+                    }
+                }
+                Err(err) => warn!(error = %err, "failed encoding audio datagram"),
+            }
+        }
+    });
+
     let conn_dgram = conn.clone();
     let backend_dgram = Arc::clone(&backend);
     let dgram_task = tokio::spawn(async move {
@@ -282,6 +342,9 @@ async fn handle_connection(
                     warn!(slot, error = %err, "failed disconnecting virtual gamepad");
                 }
             }
+            ControlMessage::ClipboardText(text) => {
+                info!(session_id, len = text.len(), "received clipboard text from client");
+            }
             ControlMessage::SetBitrateKbps(_) => {}
             other => {
                 info!(session_id, ?other, "received control message");
@@ -293,8 +356,12 @@ async fn handle_connection(
     rumble_task.abort();
     ctrl_writer_task.abort();
     video_sender_task.abort();
+    audio_sender_task.abort();
     dgram_task.abort();
     let _ = capture_thread.join();
+    if let Some(t) = audio_thread {
+        let _ = t.join();
+    }
     info!(%peer, session_id, "session closed");
     Ok(())
 }
