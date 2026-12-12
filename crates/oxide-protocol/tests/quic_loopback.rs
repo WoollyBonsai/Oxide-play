@@ -1,7 +1,8 @@
 use oxide_protocol::{
     bind_client_endpoint, build_server_config, decode_input_datagram, encode_input_datagram,
-    generate_nonce, generate_self_signed, read_control_msg, write_control_msg, ControlMessage,
-    InputDatagram, UserStore, VideoCodec, PROTOCOL_VERSION,
+    generate_nonce, generate_self_signed, packetize_video_frame, read_control_msg,
+    write_control_msg, ControlMessage, FrameReassembler, InputDatagram, TouchContact, UserStore,
+    VideoCodec, DEFAULT_FEC_GROUP_SIZE, DEFAULT_SHARD_SIZE, PROTOCOL_VERSION,
 };
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -89,6 +90,22 @@ async fn spawn_test_server(
                         }
                     );
                 }
+
+                // Stream a multi-shard synthetic frame back to the client over QUIC datagrams.
+                let synthetic_nal: Vec<u8> = (0..18_000u32).map(|i| (i % 239) as u8).collect();
+                let slices = packetize_video_frame(
+                    1,
+                    42_000,
+                    true,
+                    &synthetic_nal,
+                    DEFAULT_SHARD_SIZE,
+                    DEFAULT_FEC_GROUP_SIZE,
+                )
+                .unwrap();
+                for slice in slices {
+                    let _ = conn.send_datagram(slice);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
             });
         }
     });
@@ -160,7 +177,36 @@ async fn quic_loopback_auth_ping_and_datagram() -> anyhow::Result<()> {
     })?;
     conn.send_datagram(dgram)?;
 
-    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    // Receive and reassemble the video frame streamed from the server over QUIC datagrams.
+    let mut reassembler = FrameReassembler::default();
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let raw = conn.read_datagram().await?;
+            if let Some(done) = reassembler.push_datagram(&raw)? {
+                return Ok::<_, anyhow::Error>(done);
+            }
+        }
+    })
+    .await??;
+    assert_eq!(frame.frame_id, 1);
+    assert!(frame.is_keyframe);
+    assert_eq!(frame.data.len(), 18_000);
+
+    // Also verify TouchFrame roundtrip encoding.
+    let touch_bytes = encode_input_datagram(&InputDatagram::TouchFrame {
+        seq: 9,
+        contacts: vec![TouchContact {
+            id: 1,
+            x_norm: 32768,
+            y_norm: 16384,
+            phase: 0,
+        }],
+    })?;
+    assert!(matches!(
+        decode_input_datagram(&touch_bytes)?,
+        InputDatagram::TouchFrame { seq: 9, .. }
+    ));
+
     conn.close(0u32.into(), b"done");
     client.wait_idle().await;
     server_task.abort();

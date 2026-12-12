@@ -4,12 +4,13 @@ pub mod auth;
 pub mod messages;
 pub mod tls;
 pub mod transport;
+pub mod video;
 
 pub use auth::{generate_nonce, hash_password, verify_password, UserStore};
 pub use messages::{
     decode_input_datagram, encode_input_datagram, read_control_msg, write_control_msg,
-    ControlMessage, DatagramKind, GamepadKind, InputDatagram, VideoCodec, VideoSliceHeader,
-    PROTOCOL_VERSION,
+    ControlMessage, DatagramKind, GamepadKind, InputDatagram, TouchContact, VideoCodec,
+    VideoSliceHeader, PROTOCOL_VERSION,
 };
 pub use tls::{
     format_fingerprint, generate_self_signed, parse_fingerprint_hex, sha256_cert_fingerprint,
@@ -18,6 +19,10 @@ pub use tls::{
 pub use transport::{
     bind_client_endpoint, build_client_config, build_server_config, gaming_transport_config,
     ALPN_PROTOCOL, DEFAULT_PORT,
+};
+pub use video::{
+    decode_slice_datagram, encode_slice_datagram, packetize_video_frame, FrameReassembler,
+    ReassembledFrame, DEFAULT_FEC_GROUP_SIZE, DEFAULT_SHARD_SIZE,
 };
 
 #[cfg(test)]
@@ -58,5 +63,31 @@ mod tests {
         let hex = identity.fingerprint_hex();
         let parsed = parse_fingerprint_hex(&hex).unwrap();
         assert_eq!(parsed, identity.fingerprint);
+    }
+
+    #[test]
+    fn video_slice_fec_recovers_dropped_shard() {
+        let frame_data: Vec<u8> = (0..10_500u32).map(|i| (i % 251) as u8).collect();
+        let packets = packetize_video_frame(10, 999_000, true, &frame_data, 1000, 4).unwrap();
+        // 11 data shards + 3 parity shards (groups: [0..4], [4..8], [8..11])
+        assert_eq!(packets.len(), 14);
+
+        let mut reassembler = FrameReassembler::default();
+        // Drop shard 2 from group 0, shard 5 from group 1, and shard 9 from group 2.
+        let mut completed = None;
+        for (idx, pkt) in packets.iter().enumerate() {
+            if matches!(idx, 2 | 5 | 9) {
+                continue;
+            }
+            if let Some(frame) = reassembler.push_datagram(pkt).unwrap() {
+                completed = Some(frame);
+            }
+        }
+
+        let frame = completed.expect("FEC should recover all 3 lost shards");
+        assert_eq!(frame.frame_id, 10);
+        assert!(frame.is_keyframe);
+        assert_eq!(frame.recovered_shards, 3);
+        assert_eq!(frame.data, frame_data);
     }
 }

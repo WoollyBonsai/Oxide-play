@@ -88,10 +88,24 @@ pub enum DatagramKind {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct VideoSliceHeader {
     pub frame_id: u32,
-    pub slice_idx: u16,
-    pub slice_count: u16,
-    pub is_keyframe: bool,
     pub timestamp_us: u64,
+    pub is_keyframe: bool,
+    pub total_frame_len: u32,
+    pub shard_size: u16,
+    pub data_shards: u16,
+    pub parity_shards: u16,
+    pub group_size: u8,
+    pub shard_idx: u16,
+}
+
+/// Single multi-touch contact point for mobile/tablet clients.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TouchContact {
+    pub id: u32,
+    pub x_norm: u16,
+    pub y_norm: u16,
+    /// `0` = down, `1` = move, `2` = up/cancel.
+    pub phase: u8,
 }
 
 /// Unreliable input datagram payloads sent from client to host.
@@ -127,6 +141,10 @@ pub enum InputDatagram {
         right_y: i16,
         left_trigger: u8,
         right_trigger: u8,
+    },
+    TouchFrame {
+        seq: u32,
+        contacts: Vec<TouchContact>,
     },
 }
 
@@ -171,6 +189,7 @@ pub fn encode_input_datagram(msg: &InputDatagram) -> anyhow::Result<Bytes> {
         InputDatagram::MouseAbsolute { .. } => DatagramKind::MouseAbsolute,
         InputDatagram::KeyboardScancode { .. } => DatagramKind::KeyboardScancode,
         InputDatagram::GamepadState { .. } => DatagramKind::GamepadState,
+        InputDatagram::TouchFrame { .. } => DatagramKind::TouchFrame,
     };
     let payload = bincode::serialize(msg)?;
     let mut buf = BytesMut::with_capacity(1 + payload.len());
@@ -189,6 +208,7 @@ pub fn decode_input_datagram(raw: &[u8]) -> anyhow::Result<InputDatagram> {
         InputDatagram::MouseAbsolute { .. } => DatagramKind::MouseAbsolute as u8,
         InputDatagram::KeyboardScancode { .. } => DatagramKind::KeyboardScancode as u8,
         InputDatagram::GamepadState { .. } => DatagramKind::GamepadState as u8,
+        InputDatagram::TouchFrame { .. } => DatagramKind::TouchFrame as u8,
     };
     anyhow::ensure!(
         tag == expected_tag,
