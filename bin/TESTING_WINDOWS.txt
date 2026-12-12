@@ -1,0 +1,47 @@
+Oxide-play — Standalone Windows Test Plan (Fresh PC, No Dev Tools Needed)
+==========================================================================
+
+1. Dependencies / Prerequisites on a Fresh Windows 10/11 PC
+----------------------------------------------------------
+- OS: Windows 10 or Windows 11 (64-bit).
+- Compiler / Runtime: NONE needed! `oxide-host.exe` and `oxide-client.exe` are
+  statically linked against built-in Windows OS DLLs only (no Rust, MSVC, or
+  MinGW runtime installers needed).
+- Required ONLY for virtual Xbox 360 / DualShock 4 gamepad test (`--test-gamepad`):
+  Install **Nefarius ViGEmBus Driver** (`ViGEmBus_1.22.0_x64_x86_arm64.exe`):
+  https://github.com/nefarius/ViGEmBus/releases
+  (Screen capture, H.264 encoding, mouse, and keyboard work even without ViGEmBus.)
+- Optional (to play back `test_capture.h264`):
+  Install **VLC Media Player** or **FFmpeg (`ffplay`)**.
+
+
+2. One-Click Single-PC Localhost Test (Recommended First Test)
+--------------------------------------------------------------
+1. Download/clone `https://github.com/WoollyBonsai/Oxide-play` on the Windows PC.
+2. Open the `bin\` folder.
+3. Optional: Press `Win + R`, type `joy.cpl`, and press Enter to watch virtual
+   Xbox 360 controllers appear during the test.
+4. Double-click `5_all_in_one_localhost_test.bat`.
+   It will automatically:
+   - Create `oxide-host.toml` with test user `woolly` / `oxide123`
+   - Start `oxide-host.exe` on `127.0.0.1:48010` (logs saved to `host_test_log.txt`)
+   - Connect `oxide-client.exe` for 4 seconds with `--test-gamepad`
+   - Capture live DXGI desktop -> Media Foundation H.264 -> QUIC datagrams -> `test_capture.h264`
+   - Stop `oxide-host.exe` and print the full host log on screen.
+
+
+3. Manual Two-Window Localhost / LAN Test (Optional)
+----------------------------------------------------
+- Run `1_list_interfaces.bat` to see adapter names and LAN/Tailscale IPs.
+- Run `2_setup_user_and_firewall.bat` as Administrator (adds UDP `48010` firewall rule).
+- Run `3_start_host.bat` in Window 1 and copy the printed TLS SHA-256 fingerprint.
+- Run `4_test_localhost_client.bat` in Window 2 (or test from another machine on LAN).
+
+
+4. What to Check & Share Back
+-----------------------------
+1. Copy/paste `bin\host_test_log.txt` and the client terminal output (FPS, Mbps, RTT).
+2. Confirm whether `test_capture.h264` has non-zero size and plays back your desktop
+   in VLC or `ffplay -f h264 test_capture.h264`.
+3. Note whether ViGEmBus was installed and whether the virtual Xbox 360 controller
+   connected cleanly (or logged any error).

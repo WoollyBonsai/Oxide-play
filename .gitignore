@@ -3,12 +3,16 @@
 **/*.rs.bk
 *.pdb
 
-# Config / runtime secrets / certs
+# Config / runtime secrets / certs / test logs
 *.pem
 *.key
 *.crt
 config.local.toml
 users.local.toml
+oxide-host.toml
+bin/oxide-host.toml
+bin/*.h264
+bin/*_log.txt
 
 # IDE / OS
 .vscode/

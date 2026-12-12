@@ -35,9 +35,27 @@ Oxide-play/
 
 ---
 
-## Quick Test on Windows (2-PC Setup)
+## Quick Test on a Fresh Windows PC (Prebuilt `bin/` — No Dev Tools Required)
 
-On your **Windows 11/10 gaming PC**:
+The `bin/` folder contains standalone 64-bit Windows binaries (`oxide-host.exe` and `oxide-client.exe`) compiled with zero external runtime DLL dependencies.
+
+### Windows Dependencies
+- **Windows 10 / Windows 11 (64-bit)** (no Rust, Visual Studio, or C++ redistributable needed).
+- **Virtual Gamepads (`--test-gamepad`)**: Install the [Nefarius ViGEmBus driver](https://github.com/nefarius/ViGEmBus/releases) on the Windows host. *(Screen capture, H.264 encoding, mouse, and keyboard work without ViGEmBus.)*
+- **Optional Video Playback**: [VLC](https://www.videolan.org/) or `ffplay` (FFmpeg) to play back `test_capture.h264`.
+
+### One-Click Localhost Test (Single Windows PC)
+1. Clone or download ZIP of `https://github.com/WoollyBonsai/Oxide-play`.
+2. Open `bin\` and double-click **`5_all_in_one_localhost_test.bat`**.
+3. It sets up user `woolly`/`oxide123`, runs `oxide-host.exe` on `127.0.0.1:48010`, connects `oxide-client.exe` for 4 seconds with `--test-gamepad`, dumps `test_capture.h264`, and prints the full host + client logs.
+
+*(See [bin/TESTING_WINDOWS.txt](bin/TESTING_WINDOWS.txt) for manual 2-window / LAN firewall setup.)*
+
+---
+
+## Building from Source on Windows (Optional)
+
+On your **Windows 11/10 gaming PC** (if Rust is installed):
 ```powershell
 git clone https://github.com/WoollyBonsai/Oxide-play.git
 cd Oxide-play
@@ -46,16 +64,6 @@ cargo build --release -p oxide-host
 .\target\release\oxide-host.exe --add-user woolly --password oxide123
 $env:RUST_LOG="info"
 .\target\release\oxide-host.exe --bind-ip 0.0.0.0 --port 48010
-```
-*(Allow UDP port `48010` through Windows Firewall; install [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases) if testing virtual Xbox 360 / DualShock 4 gamepads.)*
-
-On your **client PC (Linux / Windows)**:
-```bash
-cargo run --release -p oxide-client -- \
-  --host <WINDOWS_IP> --port 48010 \
-  --user woolly --password oxide123 \
-  --fingerprint "<TLS_SHA256_FROM_HOST>" \
-  --stream-seconds 4 --test-gamepad --dump-h264 test_capture.h264
 ```
 
 ---
