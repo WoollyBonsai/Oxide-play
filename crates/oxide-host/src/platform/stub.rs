@@ -16,6 +16,12 @@ impl PlatformBackend for StubBackend {
         "stub-non-windows"
     }
 
+    fn begin_session(&self) {
+        let mut filter = self.filter.lock().unwrap();
+        filter.reset_sequences();
+        let _ = filter.update_mouse_buttons(0);
+    }
+
     fn inject_input(&self, input: &InputDatagram) -> anyhow::Result<()> {
         let mut filter = self.filter.lock().unwrap();
         if !filter.should_accept(input) {

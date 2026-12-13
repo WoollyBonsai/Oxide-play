@@ -3,7 +3,8 @@
 use super::windows_gamepad::{RumbleEvent, SharedGamepadManager, VigemGamepadManager};
 use super::PlatformBackend;
 use crate::input_state::{
-    SessionInputFilter, MOUSE_BTN_LEFT, MOUSE_BTN_MIDDLE, MOUSE_BTN_RIGHT,
+    SessionInputFilter, MOUSE_BTN_LEFT, MOUSE_BTN_MIDDLE, MOUSE_BTN_RIGHT, MOUSE_BTN_X1,
+    MOUSE_BTN_X2,
 };
 use oxide_protocol::{GamepadKind, InputDatagram, TouchContact};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,7 +16,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
     MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
     MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-    MOUSEEVENTF_WHEEL, MOUSEINPUT, MOUSE_EVENT_FLAGS,
+    MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, MOUSE_EVENT_FLAGS,
 };
 use windows::Win32::UI::Input::Pointer::{
     InitializeTouchInjection, InjectTouchInput, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT,
@@ -25,6 +26,8 @@ use windows::Win32::UI::Input::Pointer::{
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
 
 const WHEEL_DELTA: i32 = 120;
+const XBUTTON1_DATA: u32 = 0x0001;
+const XBUTTON2_DATA: u32 = 0x0002;
 
 pub struct WindowsBackend {
     input_filter: Mutex<SessionInputFilter>,
@@ -95,8 +98,21 @@ impl WindowsBackend {
             flags |= MOUSEEVENTF_MIDDLEUP;
         }
 
-        let mut inputs = Vec::with_capacity(3);
+        let mut inputs = Vec::with_capacity(7);
         inputs.push(make_mouse_input(dx, dy, 0, flags));
+
+        if edges.pressed & MOUSE_BTN_X1 != 0 {
+            inputs.push(make_mouse_input(0, 0, XBUTTON1_DATA, MOUSEEVENTF_XDOWN));
+        }
+        if edges.released & MOUSE_BTN_X1 != 0 {
+            inputs.push(make_mouse_input(0, 0, XBUTTON1_DATA, MOUSEEVENTF_XUP));
+        }
+        if edges.pressed & MOUSE_BTN_X2 != 0 {
+            inputs.push(make_mouse_input(0, 0, XBUTTON2_DATA, MOUSEEVENTF_XDOWN));
+        }
+        if edges.released & MOUSE_BTN_X2 != 0 {
+            inputs.push(make_mouse_input(0, 0, XBUTTON2_DATA, MOUSEEVENTF_XUP));
+        }
 
         if wheel_y != 0 {
             inputs.push(make_mouse_input(
@@ -168,6 +184,12 @@ impl WindowsBackend {
 impl PlatformBackend for WindowsBackend {
     fn backend_name(&self) -> &'static str {
         "windows-dxgi-sendinput-vigem"
+    }
+
+    fn begin_session(&self) {
+        let mut filter = self.input_filter.lock().unwrap();
+        filter.reset_sequences();
+        let _ = filter.update_mouse_buttons(0);
     }
 
     fn inject_input(&self, input: &InputDatagram) -> anyhow::Result<()> {

@@ -2,6 +2,7 @@
 
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
+use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -68,4 +69,36 @@ pub fn generate_nonce() -> anyhow::Result<[u8; 32]> {
     rng.fill(&mut nonce)
         .map_err(|_| anyhow::anyhow!("failed to generate random nonce"))?;
     Ok(nonce)
+}
+
+fn auth_proof_payload(username: &str, password: &str) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(32 + username.len() + password.len());
+    msg.extend_from_slice(b"oxide-play-auth-v1");
+    msg.extend_from_slice(&(username.len() as u32).to_be_bytes());
+    msg.extend_from_slice(username.as_bytes());
+    msg.extend_from_slice(&(password.len() as u32).to_be_bytes());
+    msg.extend_from_slice(password.as_bytes());
+    msg
+}
+
+/// Bind `AuthResponse` to the server's fresh challenge nonce using HMAC-SHA256.
+pub fn compute_auth_proof(nonce: &[u8; 32], username: &str, password: &str) -> [u8; 32] {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, nonce);
+    let msg = auth_proof_payload(username, password);
+    let tag = hmac::sign(&key, &msg);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(tag.as_ref());
+    out
+}
+
+/// Verify in constant time that `proof` matches `compute_auth_proof(nonce, username, password)`.
+pub fn verify_auth_proof(
+    nonce: &[u8; 32],
+    username: &str,
+    password: &str,
+    proof: &[u8; 32],
+) -> bool {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, nonce);
+    let msg = auth_proof_payload(username, password);
+    hmac::verify(&key, &msg, proof).is_ok()
 }

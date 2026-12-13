@@ -2,7 +2,7 @@
 
 **Oxide-play** is a Cloud gaming / Remote gaming host and client built in **Rust**, designed to bring ultra-low-latency remote play, flexible networking, custom authentication, and virtual gamepad emulation to **Windows 11 Home & Pro** (and cross-platform clients) over a **single-port QUIC gaming protocol**.
 
-> **Status:** Early active development (Phase 0: workspace, protocol design, and CI scaffold).
+> **Status:** Active MVP — Single-port QUIC remote gaming host & client with GUI Launcher/Control Panel (`--ui` or double-click), GPU `wgpu` rendering, hardware decode (`gpu-video` / Windows Media Foundation DXVA) + `OpenH264` fallback, persistent TLS identity + SSH-style `known_hosts` TOFU, WASAPI/ADPCM audio, ViGEmBus virtual gamepads, multi-touch, dynamic bitrate, and clipboard sync. Next up: Android & macOS dedicated builds.
 
 ---
 
@@ -12,13 +12,15 @@
 - **Single-Port QUIC Transport**: Multiplexes reliable control/auth streams and unreliable zero-head-of-line-blocking datagrams (video slices, audio frames, 1000Hz input) over **one configurable UDP port**.
 - **Full Network Flexibility**: Bind to any network adapter, LAN IP, VPN (Tailscale/ZeroTier), or `0.0.0.0` with custom port selection and optional LAN discovery.
 - **Custom Authentication**: Independent Argon2id-hashed credentials and pairing — no Microsoft Account / Windows Hello / NLA lock-in.
+- **Graphical Host Control Panel & Client Launcher (`--ui`)**: Double-clicking `oxide-host.exe` or `oxide-client.exe` (or passing `--ui`) launches a lightweight native Rust (`egui` + `wgpu`) UI for zero-overhead adapter/port/FPS/bitrate configuration, Argon2id user management, persistent TLS fingerprint copy/regen, LAN scanning, and 1-click `--play` launch.
+- **Hardened Auth & Identity**: Persistent host TLS certificate/fingerprint across restarts, challenge-nonce HMAC binding (`challenge_proof`), Argon2id credential hashing, per-IP brute-force backoff, hidden password prompt, and SSH-style `known_hosts.toml` pinning (`--trust`).
 - **Gaming-First Pipeline**:
   - **Zero-Copy Screen Capture**: DXGI Desktop Duplication (`IDXGIOutputDuplication`).
-  - **Hardware Video Encoding**: D3D11 GPU color conversion + Media Foundation H.264/HEVC (NVENC, AMD AMF, Intel QuickSync) with zero B-frames & CPU fallback.
+  - **Hardware Video Encoding & Decoding**: D3D11 GPU color conversion + Media Foundation H.264/HEVC (NVENC, AMD AMF, Intel QuickSync) with adaptive/live bitrate (`F6`/`F7`) & software fallback; client uses `wgpu` WGSL YUV/NV12 GPU shaders with aspect-ratio letterboxing and hardware decode (`gpu-video` Vulkan Video/VideoToolbox + Windows Media Foundation DXVA) with `OpenH264` fallback (`--decoder auto|hw|sw`).
   - **Low-Latency Audio**: WASAPI loopback capture → 48 kHz stereo IMA-ADPCM datagrams → `cpal` playback.
   - **LAN / Subnet Discovery**: Built-in UDP beacon (`--discover` / `--broadcast <SUBNET:PORT>`).
   - **Virtual Gamepad Emulation**: Xbox 360 & DualShock 4 emulation via ViGEmBus, including rumble/force-feedback back to the client.
-  - **Low-Latency Input**: Raw relative mouse deltas (`F8` FPS lock), absolute mouse, hardware scancode keyboard (`SendInput`), and multi-touch (`InjectTouchInput`).
+  - **Low-Latency Input & Sync**: Raw relative mouse deltas (`F8` FPS lock), letterbox-accurate absolute mouse + side buttons (`Back`/`Forward`), hardware scancodes (`SendInput`), multi-touch (`InjectTouchInput`), automatic held-key release on focus loss/disconnect, and bidirectional clipboard text sync.
 
 ---
 
@@ -46,14 +48,19 @@ The `bin/` folder contains standalone 64-bit Windows binaries (`oxide-host.exe` 
 - **Virtual Gamepads (`--test-gamepad`)**: Install the [Nefarius ViGEmBus driver](https://github.com/nefarius/ViGEmBus/releases) on the Windows host. *(Screen capture, H.264 encoding, mouse, and keyboard work without ViGEmBus.)*
 - **Optional Video Playback**: [VLC](https://www.videolan.org/) or `ffplay` (FFmpeg) to play back `test_capture.h264`.
 
+### Graphical Launcher & Control Panel (Recommended)
+- **Windows Host**: Double-click `bin\oxide-host.exe` (or run `cargo run --release -p oxide-host -- --ui`) to add users, pick network adapter/FPS/bitrate, copy your permanent TLS fingerprint, and click **Start Host**.
+- **Client (Windows / Linux)**: Double-click `bin\oxide-client.exe` (or run `cargo run --release -p oxide-client -- --ui`) to scan LAN hosts, enter credentials, configure HW/SW decoding & codec (`H.264` / `HEVC`), and click **Connect & Play**.
+
 ### Live Interactive Windowed Player (`--play`)
 Discover hosts on your LAN (`oxide-client --discover` or `--discover-target 192.168.122.255:48011`), then launch the live player from Linux or Windows:
 ```bash
 cargo run --release -p oxide-client -- \
   --host <WINDOWS_IP> --port 48010 \
-  --user woolly --password oxide123 \
-  --insecure-tofu --play
+  --user woolly --trust --play
 ```
+*(Omitting `--password` prompts securely without echo; `--trust` saves the host's SHA-256 fingerprint to `known_hosts.toml` on first connect and blocks MITM changes afterward.)*
+- **`F6` / `F7`**: Decrease / increase target encoder bitrate (`-5 / +5 Mbps`).
 - **`F8`**: Toggle **FPS Relative Mouse Lock** vs normal desktop cursor.
 - **`F9`**: Request instant keyframe (`RequestIdr`).
 - **`F11`**: Toggle borderless fullscreen.

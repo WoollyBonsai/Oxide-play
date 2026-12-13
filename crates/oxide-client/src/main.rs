@@ -2,22 +2,45 @@
 
 mod audio;
 mod decoder;
+mod gpu_renderer;
 mod input_map;
+mod known_hosts;
 mod player;
+mod ui;
+#[cfg(windows)]
+mod windows_decoder;
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
+use decoder::DecoderPreference;
+use known_hosts::{build_trust_policy, KnownHosts};
 use oxide_protocol::{
-    bind_client_endpoint, decode_audio_datagram, decode_discovery_msg, encode_discovery_msg,
-    encode_input_datagram, parse_fingerprint_hex, read_control_msg, write_control_msg,
-    ControlMessage, DatagramKind, DiscoveryMessage, FrameReassembler, GamepadKind, InputDatagram,
-    VideoCodec, DEFAULT_DISCOVERY_PORT, DEFAULT_PORT, PROTOCOL_VERSION,
+    bind_client_endpoint, bind_client_endpoint_with_policy, compute_auth_proof,
+    decode_audio_datagram, decode_discovery_msg, encode_discovery_msg, encode_input_datagram,
+    parse_fingerprint_hex, read_control_msg, write_control_msg, ControlMessage, DatagramKind,
+    DiscoveryMessage, FrameReassembler, GamepadKind, InputDatagram, VideoCodec,
+    DEFAULT_DISCOVERY_PORT, DEFAULT_PORT, PROTOCOL_VERSION,
 };
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tracing::info;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
+pub(crate) enum CodecPreference {
+    #[default]
+    Auto,
+    H264,
+    Hevc,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum TrustMode {
+    Pinned([u8; 32], bool),
+    KnownHosts { trust_new: bool },
+    InsecureTofu,
+}
 
 #[derive(Debug, Parser)]
 #[command(name = "oxide-client", about = "Oxide-play remote gaming client")]
@@ -50,7 +73,11 @@ struct Args {
     #[arg(long)]
     fingerprint: Option<String>,
 
-    /// Allow connecting without verifying the host TLS fingerprint (TOFU/dev only).
+    /// Trust and save host TLS fingerprint to known_hosts.toml on first connect (or update if changed).
+    #[arg(long)]
+    trust: bool,
+
+    /// Allow connecting without verifying the host TLS fingerprint (dev testing only).
     #[arg(long)]
     insecure_tofu: bool,
 
@@ -66,6 +93,14 @@ struct Args {
     #[arg(long)]
     no_audio: bool,
 
+    /// Video decoder backend in --play mode (`auto`, `hw`, or `sw`).
+    #[arg(long, value_enum, default_value_t = DecoderPreference::Auto)]
+    decoder: DecoderPreference,
+
+    /// Preferred video codec in --play mode (`auto`, `h264`, or `hevc`).
+    #[arg(long, value_enum, default_value_t = CodecPreference::Auto)]
+    codec: CodecPreference,
+
     /// Seconds to receive and verify incoming video/audio frames in headless CLI mode (0 to skip).
     #[arg(long, default_value_t = 1)]
     stream_seconds: u64,
@@ -77,11 +112,56 @@ struct Args {
     /// Plug in a virtual Xbox 360 gamepad and send test stick/button pulses in CLI mode.
     #[arg(long)]
     test_gamepad: bool,
+
+    /// Launch the graphical Client Launcher UI (auto-enabled when launched with no arguments).
+    #[arg(long)]
+    ui: bool,
+}
+
+fn resolve_credentials(user: String, password: String) -> anyhow::Result<(String, String)> {
+    let username = if user.is_empty() {
+        anyhow::ensure!(
+            std::io::stdin().is_terminal(),
+            "--user is required in non-interactive mode"
+        );
+        print!("Username: ");
+        std::io::stdout().flush()?;
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        line.trim().to_string()
+    } else {
+        user
+    };
+    anyhow::ensure!(!username.is_empty(), "username cannot be empty");
+
+    let env_password = std::env::var("OXIDE_PASSWORD").ok().filter(|p| !p.is_empty());
+    if env_password.is_some() {
+        std::env::remove_var("OXIDE_PASSWORD");
+    }
+
+    let pwd = if !password.is_empty() {
+        password
+    } else if let Some(env_pwd) = env_password {
+        env_pwd
+    } else {
+        anyhow::ensure!(
+            std::io::stdin().is_terminal(),
+            "--password is required in non-interactive mode"
+        );
+        rpassword::prompt_password(format!("Password for {username}: "))?
+    };
+    anyhow::ensure!(!pwd.is_empty(), "password cannot be empty");
+    Ok((username, pwd))
 }
 
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
+    let no_args = std::env::args_os().len() == 1;
     let args = Args::parse();
+
+    if args.ui || (no_args && !args.discover) {
+        return ui::run_client_ui();
+    }
 
     if args.discover {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -90,47 +170,43 @@ fn main() -> anyhow::Result<()> {
         return rt.block_on(run_discovery(args.discover_target));
     }
 
-    anyhow::ensure!(
-        !args.user.is_empty() && !args.password.is_empty(),
-        "--user and --password are required when connecting to a host (or use --discover)"
-    );
-
-    let expected_fp = match (&args.fingerprint, args.insecure_tofu) {
-        (Some(hex), _) => Some(parse_fingerprint_hex(hex)?),
-        (None, true) => None,
-        (None, false) => {
-            anyhow::bail!(
-                "pass --fingerprint <SHA256> from oxide-host output (or --insecure-tofu for dev testing)"
-            );
-        }
+    let trust_mode = match (&args.fingerprint, args.insecure_tofu, args.trust) {
+        (Some(hex), _, trust_new) => TrustMode::Pinned(parse_fingerprint_hex(hex)?, trust_new),
+        (None, true, _) => TrustMode::InsecureTofu,
+        (None, false, trust_new) => TrustMode::KnownHosts { trust_new },
     };
+
+    let (username, password) = resolve_credentials(args.user.clone(), args.password.clone())?;
 
     if args.play {
         return player::run_live_player(
             args.host,
             args.port,
-            expected_fp,
-            args.user,
-            args.password,
+            trust_mode,
+            username,
+            password,
             args.lock_mouse,
             !args.no_audio,
+            args.decoder,
+            args.codec,
         );
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    rt.block_on(run_cli_probe(args, expected_fp))
+    rt.block_on(run_cli_probe(args, username, password, trust_mode))
 }
 
-async fn run_discovery(target: SocketAddr) -> anyhow::Result<()> {
+pub(crate) async fn discover_hosts(
+    target: SocketAddr,
+) -> anyhow::Result<Vec<(SocketAddr, oxide_protocol::DiscoveryBeacon)>> {
     let socket = UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], 0))).await?;
     socket.set_broadcast(true)?;
     let probe = encode_discovery_msg(&DiscoveryMessage::Probe)?;
     socket.send_to(&probe, target).await?;
 
-    println!("Scanning for Oxide-play hosts via {target} ...");
-    let mut found = 0usize;
+    let mut found = Vec::new();
     let mut buf = [0u8; 1024];
     let deadline = Instant::now() + Duration::from_secs(2);
 
@@ -139,23 +215,35 @@ async fn run_discovery(target: SocketAddr) -> anyhow::Result<()> {
         match tokio::time::timeout(remaining, socket.recv_from(&mut buf)).await {
             Ok(Ok((len, peer))) => {
                 if let Ok(DiscoveryMessage::Beacon(beacon)) = decode_discovery_msg(&buf[..len]) {
-                    found += 1;
-                    println!(
-                        "  [{found}] {} -> {}:{} ({}, {} fps) | fingerprint={}",
-                        beacon.host_name,
-                        peer.ip(),
-                        beacon.game_port,
-                        beacon.backend,
-                        beacon.target_fps,
-                        beacon.fingerprint_hex
-                    );
+                    if !found.iter().any(|(p, b): &(SocketAddr, oxide_protocol::DiscoveryBeacon)| {
+                        p.ip() == peer.ip() && b.game_port == beacon.game_port
+                    }) {
+                        found.push((peer, beacon));
+                    }
                 }
             }
             Ok(Err(_)) | Err(_) => break,
         }
     }
+    Ok(found)
+}
 
-    if found == 0 {
+async fn run_discovery(target: SocketAddr) -> anyhow::Result<()> {
+    println!("Scanning for Oxide-play hosts via {target} ...");
+    let hosts = discover_hosts(target).await?;
+    for (idx, (peer, beacon)) in hosts.iter().enumerate() {
+        println!(
+            "  [{}] {} -> {}:{} ({}, {} fps) | fingerprint={}",
+            idx + 1,
+            beacon.host_name,
+            peer.ip(),
+            beacon.game_port,
+            beacon.backend,
+            beacon.target_fps,
+            beacon.fingerprint_hex
+        );
+    }
+    if hosts.is_empty() {
         println!("No hosts responded within 2s.");
     }
     Ok(())
@@ -164,7 +252,7 @@ async fn run_discovery(target: SocketAddr) -> anyhow::Result<()> {
 pub(crate) async fn connect_quic(
     host: &str,
     port: u16,
-    expected_fp: Option<[u8; 32]>,
+    trust_mode: TrustMode,
 ) -> anyhow::Result<(quinn::Endpoint, quinn::Connection)> {
     let target_addr: SocketAddr = tokio::net::lookup_host((host, port))
         .await?
@@ -177,14 +265,43 @@ pub(crate) async fn connect_quic(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
     };
 
-    let endpoint = bind_client_endpoint(local_bind, expected_fp)?;
+    let endpoint = match trust_mode {
+        TrustMode::InsecureTofu => bind_client_endpoint(local_bind, None)?,
+        TrustMode::Pinned(fp, trust_new) => {
+            if trust_new {
+                let policy = build_trust_policy(
+                    format!("{host}:{port}"),
+                    Some(fp),
+                    true,
+                    KnownHosts::default_path(),
+                );
+                bind_client_endpoint_with_policy(local_bind, policy)?
+            } else {
+                bind_client_endpoint(local_bind, Some(fp))?
+            }
+        }
+        TrustMode::KnownHosts { trust_new } => {
+            let policy = build_trust_policy(
+                format!("{host}:{port}"),
+                None,
+                trust_new,
+                KnownHosts::default_path(),
+            );
+            bind_client_endpoint_with_policy(local_bind, policy)?
+        }
+    };
     info!(%target_addr, "connecting over single-port QUIC");
     let conn = endpoint.connect(target_addr, "localhost")?.await?;
     Ok((endpoint, conn))
 }
 
-async fn run_cli_probe(args: Args, expected_fp: Option<[u8; 32]>) -> anyhow::Result<()> {
-    let (endpoint, conn) = connect_quic(&args.host, args.port, expected_fp).await?;
+async fn run_cli_probe(
+    args: Args,
+    username: String,
+    password: String,
+    trust_mode: TrustMode,
+) -> anyhow::Result<()> {
+    let (endpoint, conn) = connect_quic(&args.host, args.port, trust_mode).await?;
     let (mut send, mut recv) = conn.open_bi().await?;
 
     write_control_msg(
@@ -200,16 +317,18 @@ async fn run_cli_probe(args: Args, expected_fp: Option<[u8; 32]>) -> anyhow::Res
     )
     .await?;
 
-    let _challenge = match read_control_msg(&mut recv).await? {
+    let nonce = match read_control_msg(&mut recv).await? {
         ControlMessage::AuthChallenge { nonce } => nonce,
         other => anyhow::bail!("expected AuthChallenge, got {other:?}"),
     };
 
+    let challenge_proof = compute_auth_proof(&nonce, &username, &password);
     write_control_msg(
         &mut send,
         &ControlMessage::AuthResponse {
-            username: args.user,
-            password: args.password,
+            username,
+            password,
+            challenge_proof,
         },
     )
     .await?;

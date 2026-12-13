@@ -42,6 +42,7 @@ pub enum ControlMessage {
     AuthResponse {
         username: String,
         password: String,
+        challenge_proof: [u8; 32],
     },
     SessionAccept {
         session_id: u64,

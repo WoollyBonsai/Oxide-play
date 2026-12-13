@@ -11,7 +11,10 @@ pub mod video;
 pub use audio::{
     decode_audio_datagram, AudioFrameHeader, StereoAdpcmEncoder, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE,
 };
-pub use auth::{generate_nonce, hash_password, verify_password, UserStore};
+pub use auth::{
+    compute_auth_proof, generate_nonce, hash_password, verify_auth_proof, verify_password,
+    UserStore,
+};
 pub use discovery::{
     decode_discovery_msg, encode_discovery_msg, DiscoveryBeacon, DiscoveryMessage,
     DEFAULT_DISCOVERY_PORT,
@@ -22,12 +25,13 @@ pub use messages::{
     VideoSliceHeader, PROTOCOL_VERSION,
 };
 pub use tls::{
-    format_fingerprint, generate_self_signed, parse_fingerprint_hex, sha256_cert_fingerprint,
-    HostIdentity,
+    decode_hex, encode_hex, format_fingerprint, generate_self_signed, parse_fingerprint_hex,
+    sha256_cert_fingerprint, FingerprintCheckFn, HostIdentity,
 };
 pub use transport::{
-    bind_client_endpoint, build_client_config, build_server_config, gaming_transport_config,
-    ALPN_PROTOCOL, DEFAULT_PORT,
+    bind_client_endpoint, bind_client_endpoint_with_policy, build_client_config,
+    build_client_config_with_policy, build_server_config, gaming_transport_config, ALPN_PROTOCOL,
+    DEFAULT_PORT,
 };
 pub use video::{
     decode_slice_datagram, encode_slice_datagram, packetize_video_frame, FrameReassembler,
@@ -72,6 +76,23 @@ mod tests {
         let hex = identity.fingerprint_hex();
         let parsed = parse_fingerprint_hex(&hex).unwrap();
         assert_eq!(parsed, identity.fingerprint);
+
+        let cert_hex = encode_hex(identity.cert_der.as_ref());
+        let key_hex = encode_hex(&identity.key_der);
+        let restored =
+            HostIdentity::from_der(decode_hex(&cert_hex).unwrap(), decode_hex(&key_hex).unwrap())
+                .unwrap();
+        assert_eq!(restored.fingerprint, identity.fingerprint);
+    }
+
+    #[test]
+    fn auth_challenge_proof_binds_nonce_and_credentials() {
+        let nonce = [0x42u8; 32];
+        let proof = compute_auth_proof(&nonce, "woolly", "hunter2");
+        assert!(verify_auth_proof(&nonce, "woolly", "hunter2", &proof));
+        assert!(!verify_auth_proof(&[0x43u8; 32], "woolly", "hunter2", &proof));
+        assert!(!verify_auth_proof(&nonce, "woolly", "wrong", &proof));
+        assert!(!verify_auth_proof(&nonce, "other", "hunter2", &proof));
     }
 
     #[test]

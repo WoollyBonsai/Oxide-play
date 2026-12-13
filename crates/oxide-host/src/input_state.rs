@@ -9,6 +9,10 @@ pub const MOUSE_BTN_LEFT: u8 = 0x01;
 pub const MOUSE_BTN_RIGHT: u8 = 0x02;
 #[allow(dead_code)]
 pub const MOUSE_BTN_MIDDLE: u8 = 0x04;
+#[allow(dead_code)]
+pub const MOUSE_BTN_X1: u8 = 0x08;
+#[allow(dead_code)]
+pub const MOUSE_BTN_X2: u8 = 0x10;
 
 /// Computed mouse button state edges for a single input update.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -27,6 +31,13 @@ pub struct SessionInputFilter {
 }
 
 impl SessionInputFilter {
+    /// Reset sequence watermarks for a newly authenticated session.
+    pub fn reset_sequences(&mut self) {
+        self.last_mouse_seq = None;
+        self.last_touch_seq = None;
+        self.last_gamepad_seq = [None; 4];
+    }
+
     /// Returns `true` if `seq` is newer than `prev` (handling u32 wraparound).
     fn is_newer(prev: &mut Option<u32>, seq: u32) -> bool {
         match *prev {
@@ -121,5 +132,20 @@ mod tests {
         let e3 = filter.update_mouse_buttons(MOUSE_BTN_RIGHT);
         assert_eq!(e3.pressed, 0);
         assert_eq!(e3.released, MOUSE_BTN_LEFT);
+
+        // X1 / X2 side buttons work identically.
+        let e4 = filter.update_mouse_buttons(MOUSE_BTN_RIGHT | MOUSE_BTN_X1 | MOUSE_BTN_X2);
+        assert_eq!(e4.pressed, MOUSE_BTN_X1 | MOUSE_BTN_X2);
+        assert_eq!(e4.released, 0);
+
+        filter.reset_sequences();
+        assert!(filter.should_accept(&InputDatagram::MouseRelative {
+            seq: 1,
+            dx: 0,
+            dy: 0,
+            wheel_x: 0,
+            wheel_y: 0,
+            buttons_mask: 0,
+        }));
     }
 }

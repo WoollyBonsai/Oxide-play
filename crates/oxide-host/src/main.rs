@@ -5,6 +5,7 @@ mod discovery;
 mod input_state;
 mod platform;
 mod server;
+mod ui;
 
 use clap::Parser;
 use config::{list_network_interfaces, resolve_interface_ip, HostConfig};
@@ -77,11 +78,19 @@ struct Args {
     /// Disable LAN discovery responder.
     #[arg(long)]
     no_discovery: bool,
+
+    /// Regenerate the host TLS certificate & SHA-256 fingerprint and exit or run.
+    #[arg(long)]
+    regen_cert: bool,
+
+    /// Launch the graphical Host Control Panel UI (auto-enabled when launched with no arguments).
+    #[arg(long)]
+    ui: bool,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
+    let no_args = std::env::args_os().len() == 1;
     let args = Args::parse();
 
     if args.list_interfaces {
@@ -90,13 +99,20 @@ async fn main() -> anyhow::Result<()> {
 
     let mut cfg = HostConfig::load_or_default(&args.config)?;
 
+    if (args.ui || no_args) && args.add_user.is_none() {
+        return ui::run_host_ui(cfg, args.config);
+    }
+
     if let Some(username) = args.add_user {
         let password = args
             .password
             .ok_or_else(|| anyhow::anyhow!("--password is required when using --add-user"))?;
         cfg.users.set_user(&username, &password)?;
         cfg.save(&args.config)?;
-        println!("Saved Argon2id credentials for user '{username}' in {}", args.config.display());
+        println!(
+            "Saved Argon2id credentials for user '{username}' in {}",
+            args.config.display()
+        );
         return Ok(());
     }
 
@@ -137,5 +153,8 @@ async fn main() -> anyhow::Result<()> {
         cfg.discovery_enabled = false;
     }
 
-    server::run_host(cfg).await
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(server::run_host(cfg, &args.config, args.regen_cert))
 }

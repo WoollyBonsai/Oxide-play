@@ -1,8 +1,9 @@
 use oxide_protocol::{
-    bind_client_endpoint, build_server_config, decode_input_datagram, encode_input_datagram,
-    generate_nonce, generate_self_signed, packetize_video_frame, read_control_msg,
-    write_control_msg, ControlMessage, FrameReassembler, InputDatagram, TouchContact, UserStore,
-    VideoCodec, DEFAULT_FEC_GROUP_SIZE, DEFAULT_SHARD_SIZE, PROTOCOL_VERSION,
+    bind_client_endpoint, build_server_config, compute_auth_proof, decode_input_datagram,
+    encode_input_datagram, generate_nonce, generate_self_signed, packetize_video_frame,
+    read_control_msg, verify_auth_proof, write_control_msg, ControlMessage, FrameReassembler,
+    InputDatagram, TouchContact, UserStore, VideoCodec, DEFAULT_FEC_GROUP_SIZE, DEFAULT_SHARD_SIZE,
+    PROTOCOL_VERSION,
 };
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -36,13 +37,17 @@ async fn spawn_test_server(
                 let nonce = generate_nonce().unwrap();
                 let _ = write_control_msg(&mut send, &ControlMessage::AuthChallenge { nonce }).await;
 
-                let Ok(ControlMessage::AuthResponse { username, password }) =
-                    read_control_msg(&mut recv).await
+                let Ok(ControlMessage::AuthResponse {
+                    username,
+                    password,
+                    challenge_proof,
+                }) = read_control_msg(&mut recv).await
                 else {
                     return;
                 };
 
-                let valid = users.verify_user(&username, &password);
+                let valid = verify_auth_proof(&nonce, &username, &password, &challenge_proof)
+                    && users.verify_user(&username, &password);
                 if !valid {
                     let _ = write_control_msg(
                         &mut send,
@@ -137,16 +142,17 @@ async fn quic_loopback_auth_ping_and_datagram() -> anyhow::Result<()> {
     )
     .await?;
 
-    assert!(matches!(
-        read_control_msg(&mut recv).await?,
-        ControlMessage::AuthChallenge { .. }
-    ));
+    let nonce = match read_control_msg(&mut recv).await? {
+        ControlMessage::AuthChallenge { nonce } => nonce,
+        other => anyhow::bail!("expected AuthChallenge, got {other:?}"),
+    };
 
     write_control_msg(
         &mut send,
         &ControlMessage::AuthResponse {
             username: "woolly".into(),
             password: "hunter2".into(),
+            challenge_proof: compute_auth_proof(&nonce, "woolly", "hunter2"),
         },
     )
     .await?;
@@ -244,12 +250,16 @@ async fn quic_loopback_rejects_bad_password_and_bad_fingerprint() -> anyhow::Res
         },
     )
     .await?;
-    let _ = read_control_msg(&mut recv).await?;
+    let bad_nonce = match read_control_msg(&mut recv).await? {
+        ControlMessage::AuthChallenge { nonce } => nonce,
+        other => anyhow::bail!("expected AuthChallenge, got {other:?}"),
+    };
     write_control_msg(
         &mut send,
         &ControlMessage::AuthResponse {
             username: "woolly".into(),
             password: "wrong".into(),
+            challenge_proof: compute_auth_proof(&bad_nonce, "woolly", "wrong"),
         },
     )
     .await?;

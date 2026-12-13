@@ -1,7 +1,8 @@
-//! Windows 11/10 DXGI Desktop Duplication + Media Foundation H.264 hardware/software encoder.
+//! Windows 11/10 DXGI Desktop Duplication + Media Foundation H.264/HEVC hardware/software encoder.
 
 use super::{EncodedFrame, VideoCapturer};
 use anyhow::{anyhow, Context};
+use oxide_protocol::VideoCodec;
 use std::time::Instant;
 use tracing::{debug, info, warn};
 use windows::core::{Interface, GUID, PWSTR, VARIANT};
@@ -28,10 +29,11 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
 };
 use windows::Win32::Media::MediaFoundation::{
-    ICodecAPI, IMFActivate, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEventGenerator,
-    IMFSample, IMFTransform, MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS, MFCreateDXGIDeviceManager,
-    MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFMediaType_Video, MFSampleExtension_CleanPoint, MFStartup, MFTEnumEx, MFVideoFormat_H264,
+    eAVEncH265VProfile_Main_420_8, CODECAPI_AVEncCommonMeanBitRate, ICodecAPI, IMFActivate,
+    IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEventGenerator, IMFSample, IMFTransform,
+    MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer,
+    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
+    MFSampleExtension_CleanPoint, MFStartup, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC,
     MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFT_CATEGORY_VIDEO_ENCODER,
     MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_LOCALMFT,
     MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute,
@@ -214,9 +216,10 @@ impl GpuColorConverter {
     }
 }
 
-/// Captures the Windows desktop via DXGI Desktop Duplication and encodes H.264 via Media Foundation.
+/// Captures the Windows desktop via DXGI Desktop Duplication and encodes H.264/HEVC via Media Foundation.
 pub struct DxgiMfCapturer {
     display_idx: u32,
+    codec: VideoCodec,
     width: u32,
     height: u32,
     target_fps: u32,
@@ -228,7 +231,7 @@ pub struct DxgiMfCapturer {
     staging: ID3D11Texture2D,
     nv12_buf: Vec<u8>,
     has_cached_frame: bool,
-    encoder: MfH264Encoder,
+    encoder: MfVideoEncoder,
     started_at: Instant,
     frame_idx: u64,
     force_idr: bool,
@@ -240,7 +243,12 @@ pub struct DxgiMfCapturer {
 unsafe impl Send for DxgiMfCapturer {}
 
 impl DxgiMfCapturer {
-    pub fn new(display_idx: u32, target_fps: u32, bitrate_kbps: u32) -> anyhow::Result<Self> {
+    pub fn new(
+        display_idx: u32,
+        target_fps: u32,
+        bitrate_kbps: u32,
+        codec: VideoCodec,
+    ) -> anyhow::Result<Self> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).context("MFStartup failed")?;
@@ -281,8 +289,9 @@ impl DxgiMfCapturer {
                 }
             };
 
-            let encoder = MfH264Encoder::new_with_fallback(
+            let encoder = MfVideoEncoder::new_with_fallback(
                 &device,
+                codec,
                 width,
                 height,
                 target_fps,
@@ -293,16 +302,18 @@ impl DxgiMfCapturer {
 
             info!(
                 display_idx,
+                ?codec,
                 width,
                 height,
                 target_fps,
                 bitrate_kbps,
                 gpu_zero_copy = encoder.uses_d3d_surfaces && gpu_converter.is_some(),
-                "DXGI + Media Foundation H.264 pipeline ready"
+                "DXGI + Media Foundation video pipeline ready"
             );
 
             Ok(Self {
                 display_idx,
+                codec,
                 width,
                 height,
                 target_fps: target_fps.max(1),
@@ -335,8 +346,9 @@ impl DxgiMfCapturer {
             self.gpu_converter =
                 unsafe { GpuColorConverter::new(&self.device, w, h, self.target_fps).ok() };
             self.encoder = unsafe {
-                MfH264Encoder::new_with_fallback(
+                MfVideoEncoder::new_with_fallback(
                     &self.device,
+                    self.codec,
                     w,
                     h,
                     self.target_fps,
@@ -363,6 +375,14 @@ impl VideoCapturer for DxgiMfCapturer {
 
     fn request_idr(&mut self) {
         self.force_idr = true;
+    }
+
+    fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) {
+        let clamped = bitrate_kbps.clamp(1_000, 150_000);
+        if self.bitrate_kbps != clamped {
+            self.bitrate_kbps = clamped;
+            self.encoder.set_bitrate_kbps(clamped);
+        }
     }
 
     fn next_frame(&mut self, timeout_ms: u32) -> anyhow::Result<Option<EncodedFrame>> {
@@ -443,8 +463,9 @@ impl VideoCapturer for DxgiMfCapturer {
                         Err(err) if !self.logged_first_frame => {
                             warn!(error = %err, "D3D11 surface encode failed; switching to CPU NV12 encoder fallback");
                             self.encoder = unsafe {
-                                MfH264Encoder::new_with_fallback(
+                                MfVideoEncoder::new_with_fallback(
                                     &self.device,
+                                    self.codec,
                                     self.width,
                                     self.height,
                                     self.target_fps,
@@ -457,10 +478,11 @@ impl VideoCapturer for DxgiMfCapturer {
                             match self.encode_cpu_copy(&tex, timestamp_hns, frame_dur_hns, true) {
                                 Ok(out) => out,
                                 Err(hw_cpu_err) if self.encoder.is_hardware => {
-                                    warn!(error = %hw_cpu_err, "Hardware MFT CPU NV12 encode failed; falling back to software H.264 MFT");
+                                    warn!(error = %hw_cpu_err, "Hardware MFT CPU NV12 encode failed; falling back to software MFT");
                                     self.encoder = unsafe {
-                                        MfH264Encoder::new_with_fallback(
+                                        MfVideoEncoder::new_with_fallback(
                                             &self.device,
+                                            self.codec,
                                             self.width,
                                             self.height,
                                             self.target_fps,
@@ -527,10 +549,11 @@ impl DxgiMfCapturer {
         match self.encode_cpu_copy(tex, timestamp_hns, frame_dur_hns, force_kf) {
             Ok(out) => Ok(out),
             Err(err) if !self.logged_first_frame && self.encoder.is_hardware => {
-                warn!(error = %err, "Hardware MFT encode failed; falling back to software H.264 MFT");
+                warn!(error = %err, "Hardware MFT encode failed; falling back to software MFT");
                 self.encoder = unsafe {
-                    MfH264Encoder::new_with_fallback(
+                    MfVideoEncoder::new_with_fallback(
                         &self.device,
+                        self.codec,
                         self.width,
                         self.height,
                         self.target_fps,
@@ -627,7 +650,7 @@ unsafe fn create_staging_texture(
     tex.ok_or_else(|| anyhow!("CreateTexture2D staging failed"))
 }
 
-struct MfH264Encoder {
+struct MfVideoEncoder {
     transform: IMFTransform,
     is_hardware: bool,
     is_async: bool,
@@ -637,9 +660,11 @@ struct MfH264Encoder {
     _dxgi_mgr: Option<IMFDXGIDeviceManager>,
 }
 
-impl MfH264Encoder {
+impl MfVideoEncoder {
+    #[allow(clippy::too_many_arguments)]
     unsafe fn new_with_fallback(
         device: &ID3D11Device,
+        codec: VideoCodec,
         width: u32,
         height: u32,
         fps: u32,
@@ -647,8 +672,8 @@ impl MfH264Encoder {
         allow_hardware: bool,
         allow_d3d_surfaces: bool,
     ) -> anyhow::Result<Self> {
-        let candidates = activate_h264_candidates()?;
-        let mut last_err = anyhow!("no Media Foundation H.264 encoder candidates found");
+        let candidates = activate_encoder_candidates(codec)?;
+        let mut last_err = anyhow!("no Media Foundation {codec:?} encoder candidates found");
 
         for (transform, name, is_hardware, is_async) in candidates {
             if is_hardware && !allow_hardware {
@@ -658,6 +683,7 @@ impl MfH264Encoder {
             match Self::configure_mft(
                 transform,
                 &name,
+                codec,
                 is_hardware,
                 is_async,
                 try_d3d,
@@ -669,7 +695,7 @@ impl MfH264Encoder {
             ) {
                 Ok(enc) => return Ok(enc),
                 Err(err) => {
-                    warn!(encoder = %name, is_hardware, error = %err, "encoder candidate failed setup; trying next MFT");
+                    warn!(encoder = %name, ?codec, is_hardware, error = %err, "encoder candidate failed setup; trying next MFT");
                     last_err = err;
                 }
             }
@@ -678,10 +704,25 @@ impl MfH264Encoder {
         Err(last_err)
     }
 
+    fn set_bitrate_kbps(&self, bitrate_kbps: u32) {
+        unsafe {
+            if let Ok(codec_api) = self.transform.cast::<ICodecAPI>() {
+                let bps = bitrate_kbps.saturating_mul(1000);
+                if codec_api
+                    .SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bps))
+                    .is_ok()
+                {
+                    info!(bitrate_kbps, "dynamically updated encoder bitrate");
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     unsafe fn configure_mft(
         transform: IMFTransform,
         name: &str,
+        codec: VideoCodec,
         is_hardware: bool,
         is_async: bool,
         try_d3d: bool,
@@ -703,6 +744,10 @@ impl MfH264Encoder {
         if let Ok(codec_api) = transform.cast::<ICodecAPI>() {
             let _ = codec_api.SetValue(&CODECAPI_RATE_CONTROL_MODE, &VARIANT::from(0u32));
             let _ = codec_api.SetValue(&CODECAPI_B_PICTURE_COUNT, &VARIANT::from(0u32));
+            let _ = codec_api.SetValue(
+                &CODECAPI_AVEncCommonMeanBitRate,
+                &VARIANT::from(bitrate_kbps.saturating_mul(1000)),
+            );
         }
 
         let mut dxgi_mgr_opt = None;
@@ -724,19 +769,25 @@ impl MfH264Encoder {
             }
         }
 
+        let (out_subtype, out_profile) = match codec {
+            VideoCodec::H264 => (MFVideoFormat_H264, H264_PROFILE_MAIN),
+            VideoCodec::Hevc => (MFVideoFormat_HEVC, eAVEncH265VProfile_Main_420_8.0 as u32),
+            VideoCodec::Av1 => anyhow::bail!("AV1 encode not implemented yet"),
+        };
+
         let out_type = MFCreateMediaType()?;
         out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-        out_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+        out_type.SetGUID(&MF_MT_SUBTYPE, &out_subtype)?;
         out_type.SetUINT32(&MF_MT_AVG_BITRATE, bitrate_kbps.saturating_mul(1000))?;
         out_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(width, height))?;
         out_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps.max(1), 1))?;
         out_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))?;
         out_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
         out_type.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1)?;
-        out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, H264_PROFILE_MAIN)?;
+        out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, out_profile)?;
         transform
             .SetOutputType(0, &out_type, 0)
-            .context("SetOutputType(H264) failed")?;
+            .with_context(|| format!("SetOutputType({codec:?}) failed"))?;
 
         let in_type = MFCreateMediaType()?;
         in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -954,7 +1005,7 @@ impl MfH264Encoder {
     }
 }
 
-impl Drop for MfH264Encoder {
+impl Drop for MfVideoEncoder {
     fn drop(&mut self) {
         unsafe {
             let _ = self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
@@ -963,14 +1014,21 @@ impl Drop for MfH264Encoder {
     }
 }
 
-unsafe fn activate_h264_candidates() -> anyhow::Result<Vec<(IMFTransform, String, bool, bool)>> {
+unsafe fn activate_encoder_candidates(
+    codec: VideoCodec,
+) -> anyhow::Result<Vec<(IMFTransform, String, bool, bool)>> {
+    let out_subtype = match codec {
+        VideoCodec::H264 => MFVideoFormat_H264,
+        VideoCodec::Hevc => MFVideoFormat_HEVC,
+        VideoCodec::Av1 => anyhow::bail!("AV1 encode not implemented yet"),
+    };
     let input = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
         guidSubtype: MFVideoFormat_NV12,
     };
     let output = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
-        guidSubtype: MFVideoFormat_H264,
+        guidSubtype: out_subtype,
     };
 
     let mut result = Vec::new();

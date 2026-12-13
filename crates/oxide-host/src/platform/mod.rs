@@ -1,6 +1,6 @@
 //! Platform abstraction boundary for video capture/encode, input injection, and virtual gamepads.
 
-use oxide_protocol::{GamepadKind, InputDatagram};
+use oxide_protocol::{GamepadKind, InputDatagram, VideoCodec};
 use std::time::{Duration, Instant};
 
 #[cfg(not(windows))]
@@ -32,12 +32,14 @@ pub trait VideoCapturer: Send {
     fn width(&self) -> u32;
     fn height(&self) -> u32;
     fn request_idr(&mut self);
+    fn set_bitrate_kbps(&mut self, _bitrate_kbps: u32) {}
     fn next_frame(&mut self, timeout_ms: u32) -> anyhow::Result<Option<EncodedFrame>>;
 }
 
 /// Platform-specific host input & virtual gamepad capabilities.
 pub trait PlatformBackend: Send + Sync {
     fn backend_name(&self) -> &'static str;
+    fn begin_session(&self);
     fn inject_input(&self, input: &InputDatagram) -> anyhow::Result<()>;
     fn connect_gamepad(&self, slot: u8, kind: GamepadKind) -> anyhow::Result<()>;
     fn disconnect_gamepad(&self, slot: u8) -> anyhow::Result<()>;
@@ -123,25 +125,45 @@ pub fn create_video_capturer(
     target_fps: u32,
     bitrate_kbps: u32,
     test_pattern: bool,
-) -> anyhow::Result<Box<dyn VideoCapturer>> {
+    preferred_codecs: &[VideoCodec],
+) -> anyhow::Result<(VideoCodec, Box<dyn VideoCapturer>)> {
     if test_pattern {
-        return Ok(Box::new(TestPatternCapturer::new(1920, 1080, target_fps)));
+        return Ok((
+            VideoCodec::H264,
+            Box::new(TestPatternCapturer::new(1920, 1080, target_fps)),
+        ));
     }
 
     #[cfg(windows)]
     {
-        let _ = (display_idx, bitrate_kbps);
-        Ok(Box::new(windows_video::DxgiMfCapturer::new(
-            display_idx,
-            target_fps,
-            bitrate_kbps,
-        )?))
+        let mut try_order: Vec<VideoCodec> = preferred_codecs
+            .iter()
+            .copied()
+            .filter(|c| matches!(c, VideoCodec::H264 | VideoCodec::Hevc))
+            .collect();
+        if try_order.is_empty() {
+            try_order.push(VideoCodec::H264);
+        }
+        let mut last_err = None;
+        for codec in try_order {
+            match windows_video::DxgiMfCapturer::new(display_idx, target_fps, bitrate_kbps, codec) {
+                Ok(cap) => return Ok((codec, Box::new(cap))),
+                Err(err) => {
+                    tracing::warn!(?codec, error = %err, "video encoder init failed; trying fallback codec");
+                    last_err = Some(err);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no compatible video encoder")))
     }
 
     #[cfg(not(windows))]
     {
-        let _ = (display_idx, bitrate_kbps);
-        Ok(Box::new(TestPatternCapturer::new(1920, 1080, target_fps)))
+        let _ = (display_idx, bitrate_kbps, preferred_codecs);
+        Ok((
+            VideoCodec::H264,
+            Box::new(TestPatternCapturer::new(1920, 1080, target_fps)),
+        ))
     }
 }
 

@@ -6,29 +6,94 @@ use crate::platform::{
     create_audio_capturer, create_video_capturer, EncodedFrame, HostBackend, PlatformBackend,
 };
 use oxide_protocol::{
-    build_server_config, decode_input_datagram, generate_nonce, generate_self_signed,
-    packetize_video_frame, read_control_msg, write_control_msg, ControlMessage, DiscoveryBeacon,
-    StereoAdpcmEncoder, UserStore, VideoCodec, AUDIO_SAMPLE_RATE, DEFAULT_FEC_GROUP_SIZE,
+    build_server_config, decode_input_datagram, generate_nonce, packetize_video_frame,
+    read_control_msg, verify_auth_proof, write_control_msg, ControlMessage, DiscoveryBeacon,
+    InputDatagram, StereoAdpcmEncoder, UserStore, AUDIO_SAMPLE_RATE, DEFAULT_FEC_GROUP_SIZE,
     DEFAULT_SHARD_SIZE, PROTOCOL_VERSION,
 };
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
 use tracing::{error, info, warn};
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Default)]
+pub struct HostRuntimeStats {
+    pub running: AtomicBool,
+    pub active_sessions: AtomicUsize,
+    pub listen_addr: Mutex<Option<String>>,
+    pub fingerprint: Mutex<String>,
+    pub last_peer: Mutex<Option<String>>,
+    pub last_error: Mutex<Option<String>>,
+}
+
+#[derive(Default)]
+struct AuthRateLimiter {
+    failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
+}
+
+impl AuthRateLimiter {
+    fn check_blocked(&self, ip: IpAddr) -> Option<Duration> {
+        let mut map = self.failures.lock().unwrap();
+        let (count, last) = map.get(&ip).copied()?;
+        if count < 2 {
+            return None;
+        }
+        let exp = (count - 2).min(5);
+        let cooldown = Duration::from_secs((1u64 << exp).min(30));
+        let elapsed = last.elapsed();
+        if elapsed < cooldown {
+            Some(cooldown - elapsed)
+        } else {
+            if elapsed > Duration::from_secs(300) {
+                map.remove(&ip);
+            }
+            None
+        }
+    }
+
+    fn record_failure(&self, ip: IpAddr) {
+        let mut map = self.failures.lock().unwrap();
+        let entry = map.entry(ip).or_insert((0, Instant::now()));
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = Instant::now();
+    }
+
+    fn record_success(&self, ip: IpAddr) {
+        self.failures.lock().unwrap().remove(&ip);
+    }
+}
+
 /// Run the single-port QUIC host listener until interrupted.
-pub async fn run_host(config: HostConfig) -> anyhow::Result<()> {
+pub async fn run_host(
+    config: HostConfig,
+    config_path: &Path,
+    regen_cert: bool,
+) -> anyhow::Result<()> {
+    let (_tx, rx) = watch::channel(false);
+    let stats = Arc::new(HostRuntimeStats::default());
+    run_host_with_shutdown(config, config_path, regen_cert, rx, stats).await
+}
+
+/// Run the single-port QUIC host listener until `shutdown_rx` becomes `true`.
+pub async fn run_host_with_shutdown(
+    mut config: HostConfig,
+    config_path: &Path,
+    regen_cert: bool,
+    mut shutdown_rx: watch::Receiver<bool>,
+    stats: Arc<HostRuntimeStats>,
+) -> anyhow::Result<()> {
     anyhow::ensure!(
         !config.users.is_empty(),
         "no host users configured; add one first with: oxide-host --add-user <username> --password <password>"
     );
 
-    let mut sans = vec!["localhost".to_string(), config.bind_ip.to_string()];
-    if config.bind_ip.is_unspecified() {
-        sans.push("127.0.0.1".to_string());
-    }
-    let identity = generate_self_signed(sans)?;
+    let identity = config.load_or_create_identity(config_path, regen_cert)?;
     let fingerprint = identity.fingerprint_hex();
     let server_cfg = build_server_config(&identity)?;
     let endpoint = quinn::Endpoint::server(server_cfg, config.socket_addr())?;
@@ -36,8 +101,9 @@ pub async fn run_host(config: HostConfig) -> anyhow::Result<()> {
     let local_addr = endpoint.local_addr()?;
     let backend: Arc<dyn PlatformBackend> = Arc::new(HostBackend::default());
     let users = Arc::new(config.users.clone());
+    let rate_limiter = Arc::new(AuthRateLimiter::default());
 
-    let _discovery_task = if config.discovery_enabled {
+    let discovery_task = if config.discovery_enabled {
         let host_name = std::env::var("COMPUTERNAME")
             .or_else(|_| std::env::var("HOSTNAME"))
             .unwrap_or_else(|_| "Oxide-Host".into());
@@ -57,6 +123,11 @@ pub async fn run_host(config: HostConfig) -> anyhow::Result<()> {
         None
     };
 
+    *stats.listen_addr.lock().unwrap() = Some(format!("udp://{local_addr}"));
+    *stats.fingerprint.lock().unwrap() = fingerprint.clone();
+    *stats.last_error.lock().unwrap() = None;
+    stats.running.store(true, Ordering::Relaxed);
+
     info!(
         listen = %local_addr,
         backend = backend.backend_name(),
@@ -66,17 +137,40 @@ pub async fn run_host(config: HostConfig) -> anyhow::Result<()> {
     println!("Oxide-play host listening on udp://{local_addr}");
     println!("TLS SHA-256 fingerprint: {fingerprint}");
 
-    while let Some(incoming) = endpoint.accept().await {
-        let users = Arc::clone(&users);
-        let backend = Arc::clone(&backend);
-        let cfg = config.clone();
-        tokio::spawn(async move {
-            if let Err(err) = handle_connection(incoming, users, backend, cfg).await {
-                warn!(error = %err, "client session ended with error");
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    info!("host shutdown requested");
+                    break;
+                }
             }
-        });
+            incoming_opt = endpoint.accept() => {
+                let Some(incoming) = incoming_opt else {
+                    break;
+                };
+                let users = Arc::clone(&users);
+                let backend = Arc::clone(&backend);
+                let rate_limiter = Arc::clone(&rate_limiter);
+                let cfg = config.clone();
+                let stats_sess = Arc::clone(&stats);
+                tokio::spawn(async move {
+                    if let Err(err) =
+                        handle_connection(incoming, users, backend, rate_limiter, cfg, stats_sess).await
+                    {
+                        warn!(error = %err, "client session ended with error");
+                    }
+                });
+            }
+        }
     }
 
+    if let Some(t) = discovery_task {
+        t.abort();
+    }
+    endpoint.close(0u32.into(), b"host_shutdown");
+    stats.running.store(false, Ordering::Relaxed);
+    *stats.listen_addr.lock().unwrap() = None;
     Ok(())
 }
 
@@ -84,7 +178,9 @@ async fn handle_connection(
     incoming: quinn::Incoming,
     users: Arc<UserStore>,
     backend: Arc<dyn PlatformBackend>,
+    rate_limiter: Arc<AuthRateLimiter>,
     cfg: HostConfig,
+    stats: Arc<HostRuntimeStats>,
 ) -> anyhow::Result<()> {
     let conn = incoming.await?;
     let peer = conn.remote_address();
@@ -116,21 +212,46 @@ async fn handle_connection(
         other => anyhow::bail!("expected ClientHello, got {other:?}"),
     };
 
+    if let Some(wait) = rate_limiter.check_blocked(peer.ip()) {
+        warn!(%peer, wait_secs = wait.as_secs_f32(), "auth rate-limited");
+        write_control_msg(
+            &mut send,
+            &ControlMessage::SessionReject {
+                reason: format!(
+                    "too many failed login attempts; retry in {}s",
+                    wait.as_secs().max(1)
+                ),
+            },
+        )
+        .await?;
+        let _ = send.finish();
+        let _ = tokio::time::timeout(Duration::from_millis(250), send.stopped()).await;
+        conn.close(1u32.into(), b"rate_limited");
+        return Ok(());
+    }
+
     let nonce = generate_nonce()?;
     write_control_msg(&mut send, &ControlMessage::AuthChallenge { nonce }).await?;
 
-    let (username, password) = match read_control_msg(&mut recv).await? {
-        ControlMessage::AuthResponse { username, password } => (username, password),
+    let (username, password, challenge_proof) = match read_control_msg(&mut recv).await? {
+        ControlMessage::AuthResponse {
+            username,
+            password,
+            challenge_proof,
+        } => (username, password, challenge_proof),
         other => anyhow::bail!("expected AuthResponse, got {other:?}"),
     };
 
     let users_for_verify = Arc::clone(&users);
     let user_clone = username.clone();
-    let authenticated =
-        tokio::task::spawn_blocking(move || users_for_verify.verify_user(&user_clone, &password))
-            .await?;
+    let authenticated = tokio::task::spawn_blocking(move || {
+        verify_auth_proof(&nonce, &user_clone, &password, &challenge_proof)
+            && users_for_verify.verify_user(&user_clone, &password)
+    })
+    .await?;
 
     if !authenticated {
+        rate_limiter.record_failure(peer.ip());
         warn!(%peer, %username, %client_name, "authentication failed");
         write_control_msg(
             &mut send,
@@ -140,22 +261,23 @@ async fn handle_connection(
         )
         .await?;
         let _ = send.finish();
-        let _ = tokio::time::timeout(std::time::Duration::from_millis(250), send.stopped()).await;
+        let _ = tokio::time::timeout(Duration::from_millis(250), send.stopped()).await;
         conn.close(1u32.into(), b"unauthorized");
         return Ok(());
     }
+    rate_limiter.record_success(peer.ip());
+    backend.begin_session();
+    stats.active_sessions.fetch_add(1, Ordering::Relaxed);
+    *stats.last_peer.lock().unwrap() = Some(format!("{username}@{peer}"));
 
-    let codec = codecs
-        .into_iter()
-        .find(|c| matches!(c, VideoCodec::H264 | VideoCodec::Hevc))
-        .unwrap_or(VideoCodec::H264);
     let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
 
-    let mut capturer = match create_video_capturer(
+    let (codec, mut capturer) = match create_video_capturer(
         cfg.display_idx,
         cfg.target_fps,
         cfg.max_bitrate_kbps,
         cfg.test_pattern,
+        &codecs,
     ) {
         Ok(c) => c,
         Err(err) => {
@@ -192,14 +314,20 @@ async fn handle_connection(
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let idr_flag = Arc::new(AtomicBool::new(false));
+    let pending_bitrate = Arc::new(AtomicU32::new(0));
     let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<EncodedFrame>(2);
 
     let stop_cap = Arc::clone(&stop_flag);
     let idr_cap = Arc::clone(&idr_flag);
+    let bitrate_cap = Arc::clone(&pending_bitrate);
     let capture_thread = std::thread::spawn(move || {
         while !stop_cap.load(Ordering::Relaxed) {
             if idr_cap.swap(false, Ordering::Relaxed) {
                 capturer.request_idr();
+            }
+            let new_kbps = bitrate_cap.swap(0, Ordering::Relaxed);
+            if new_kbps > 0 {
+                capturer.set_bitrate_kbps(new_kbps);
             }
             match capturer.next_frame(16) {
                 Ok(Some(frame)) => {
@@ -277,12 +405,30 @@ async fn handle_connection(
         }
     });
 
+    let held_keys: Arc<Mutex<HashSet<(u16, bool)>>> = Arc::new(Mutex::new(HashSet::new()));
+    let connected_slots: Arc<Mutex<HashSet<u8>>> = Arc::new(Mutex::new(HashSet::new()));
+
     let conn_dgram = conn.clone();
     let backend_dgram = Arc::clone(&backend);
+    let held_keys_dgram = Arc::clone(&held_keys);
     let dgram_task = tokio::spawn(async move {
         while let Ok(raw) = conn_dgram.read_datagram().await {
             match decode_input_datagram(&raw) {
                 Ok(input) => {
+                    if let InputDatagram::KeyboardScancode {
+                        scancode,
+                        extended,
+                        pressed,
+                        ..
+                    } = &input
+                    {
+                        let mut keys = held_keys_dgram.lock().unwrap();
+                        if *pressed {
+                            keys.insert((*scancode, *extended));
+                        } else {
+                            keys.remove(&(*scancode, *extended));
+                        }
+                    }
                     if let Err(err) = backend_dgram.inject_input(&input) {
                         error!(error = %err, "failed injecting input");
                     }
@@ -324,6 +470,44 @@ async fn handle_connection(
         }
     });
 
+    let last_clipboard = Arc::new(Mutex::new(String::new()));
+    let stop_clip = Arc::clone(&stop_flag);
+    let clip_state = Arc::clone(&last_clipboard);
+    let ctrl_tx_clip = ctrl_tx.clone();
+    let clipboard_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(500));
+        while !stop_clip.load(Ordering::Relaxed) {
+            interval.tick().await;
+            let current = tokio::task::spawn_blocking(|| {
+                arboard::Clipboard::new().ok().and_then(|mut cb| cb.get_text().ok())
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(text) = current {
+                if !text.is_empty() && text.len() <= 48 * 1024 {
+                    let changed = {
+                        let mut guard = clip_state.lock().unwrap();
+                        if *guard != text {
+                            *guard = text.clone();
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if changed
+                        && ctrl_tx_clip
+                            .send(ControlMessage::ClipboardText(text))
+                            .await
+                            .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
     while let Ok(msg) = read_control_msg(&mut recv).await {
         match msg {
             ControlMessage::Ping(ts) => {
@@ -335,17 +519,34 @@ async fn handle_connection(
             ControlMessage::GamepadConnect { slot, kind } => {
                 if let Err(err) = backend.connect_gamepad(slot, kind) {
                     warn!(slot, ?kind, error = %err, "failed connecting virtual gamepad");
+                } else {
+                    connected_slots.lock().unwrap().insert(slot);
                 }
             }
             ControlMessage::GamepadDisconnect { slot } => {
+                connected_slots.lock().unwrap().remove(&slot);
                 if let Err(err) = backend.disconnect_gamepad(slot) {
                     warn!(slot, error = %err, "failed disconnecting virtual gamepad");
                 }
             }
             ControlMessage::ClipboardText(text) => {
-                info!(session_id, len = text.len(), "received clipboard text from client");
+                if text.len() <= 48 * 1024 {
+                    {
+                        let mut guard = last_clipboard.lock().unwrap();
+                        *guard = text.clone();
+                    }
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Ok(mut cb) = arboard::Clipboard::new() {
+                            let _ = cb.set_text(text);
+                        }
+                    })
+                    .await;
+                }
             }
-            ControlMessage::SetBitrateKbps(_) => {}
+            ControlMessage::SetBitrateKbps(kbps) => {
+                let clamped = kbps.clamp(1_000, 150_000);
+                pending_bitrate.store(clamped, Ordering::Relaxed);
+            }
             other => {
                 info!(session_id, ?other, "received control message");
             }
@@ -353,6 +554,7 @@ async fn handle_connection(
     }
 
     stop_flag.store(true, Ordering::Relaxed);
+    clipboard_task.abort();
     rumble_task.abort();
     ctrl_writer_task.abort();
     video_sender_task.abort();
@@ -362,6 +564,29 @@ async fn handle_connection(
     if let Some(t) = audio_thread {
         let _ = t.join();
     }
+
+    // Ensure no held keys, mouse buttons, or virtual controllers remain stuck after disconnect.
+    let _ = backend.inject_input(&InputDatagram::MouseRelative {
+        seq: u32::MAX,
+        dx: 0,
+        dy: 0,
+        wheel_x: 0,
+        wheel_y: 0,
+        buttons_mask: 0,
+    });
+    for (scancode, extended) in held_keys.lock().unwrap().drain() {
+        let _ = backend.inject_input(&InputDatagram::KeyboardScancode {
+            seq: 0,
+            scancode,
+            extended,
+            pressed: false,
+        });
+    }
+    for slot in connected_slots.lock().unwrap().drain() {
+        let _ = backend.disconnect_gamepad(slot);
+    }
+
+    stats.active_sessions.fetch_sub(1, Ordering::Relaxed);
     info!(%peer, session_id, "session closed");
     Ok(())
 }

@@ -15,6 +15,18 @@ pub struct HostIdentity {
 }
 
 impl HostIdentity {
+    /// Reconstruct a `HostIdentity` from persisted DER certificate and PKCS#8 private key bytes.
+    pub fn from_der(cert_der: Vec<u8>, key_der: Vec<u8>) -> anyhow::Result<Self> {
+        anyhow::ensure!(!cert_der.is_empty(), "empty TLS certificate DER");
+        anyhow::ensure!(!key_der.is_empty(), "empty TLS private key DER");
+        let fingerprint = sha256_cert_fingerprint(&cert_der);
+        Ok(Self {
+            cert_der: CertificateDer::from(cert_der),
+            key_der,
+            fingerprint,
+        })
+    }
+
     /// Format the certificate SHA-256 fingerprint as colon-separated uppercase hex.
     pub fn fingerprint_hex(&self) -> String {
         format_fingerprint(&self.fingerprint)
@@ -24,6 +36,31 @@ impl HostIdentity {
     pub fn private_key(&self) -> PrivateKeyDer<'static> {
         PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key_der.clone()))
     }
+}
+
+/// Encode arbitrary bytes as lowercase hexadecimal.
+pub fn encode_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Decode a hexadecimal string (whitespace/colons/hyphens ignored) into bytes.
+pub fn decode_hex(input: &str) -> anyhow::Result<Vec<u8>> {
+    let clean: String = input
+        .chars()
+        .filter(|c| !matches!(c, ':' | '-' | ' ' | '\n' | '\r' | '\t'))
+        .collect();
+    anyhow::ensure!(clean.len() % 2 == 0, "hex string must have even length");
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    for chunk in clean.as_bytes().chunks_exact(2) {
+        let hex_pair = std::str::from_utf8(chunk)?;
+        out.push(u8::from_str_radix(hex_pair, 16)?);
+    }
+    Ok(out)
 }
 
 /// Generate a self-signed TLS certificate for the given hostnames / IP strings.
@@ -87,17 +124,38 @@ pub(crate) fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-/// TLS server certificate verifier supporting either explicit SHA-256 pinning or TOFU.
-#[derive(Debug)]
+/// Callback invoked during TLS handshake with the server's SHA-256 cert fingerprint.
+pub type FingerprintCheckFn = Arc<dyn Fn(&[u8; 32]) -> Result<(), String> + Send + Sync>;
+
+/// TLS server certificate verifier supporting explicit SHA-256 pinning, custom policy, or TOFU.
 pub(crate) struct FingerprintVerifier {
     expected_fingerprint: Option<[u8; 32]>,
+    policy: Option<FingerprintCheckFn>,
     provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl std::fmt::Debug for FingerprintVerifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FingerprintVerifier")
+            .field("expected_fingerprint", &self.expected_fingerprint)
+            .field("has_policy", &self.policy.is_some())
+            .finish()
+    }
 }
 
 impl FingerprintVerifier {
     pub fn new(expected_fingerprint: Option<[u8; 32]>) -> Self {
         Self {
             expected_fingerprint,
+            policy: None,
+            provider: crypto_provider(),
+        }
+    }
+
+    pub fn with_policy(policy: FingerprintCheckFn) -> Self {
+        Self {
+            expected_fingerprint: None,
+            policy: Some(policy),
             provider: crypto_provider(),
         }
     }
@@ -120,6 +178,11 @@ impl ServerCertVerifier for FingerprintVerifier {
                     format_fingerprint(&expected),
                     format_fingerprint(&actual)
                 )));
+            }
+        }
+        if let Some(policy) = &self.policy {
+            if let Err(reason) = policy(&actual) {
+                return Err(RustlsError::General(reason));
             }
         }
         Ok(ServerCertVerified::assertion())

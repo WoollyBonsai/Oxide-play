@@ -1,6 +1,6 @@
 //! Single-port QUIC endpoint & transport tuning for low-latency remote gaming.
 
-use crate::tls::{crypto_provider, FingerprintVerifier, HostIdentity};
+use crate::tls::{crypto_provider, FingerprintCheckFn, FingerprintVerifier, HostIdentity};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -40,8 +40,20 @@ pub fn build_server_config(identity: &HostIdentity) -> anyhow::Result<quinn::Ser
 pub fn build_client_config(
     expected_fingerprint: Option<[u8; 32]>,
 ) -> anyhow::Result<quinn::ClientConfig> {
+    build_client_config_with_verifier(Arc::new(FingerprintVerifier::new(expected_fingerprint)))
+}
+
+/// Build a `quinn::ClientConfig` using a custom fingerprint policy callback (e.g., TOFU known_hosts).
+pub fn build_client_config_with_policy(
+    policy: FingerprintCheckFn,
+) -> anyhow::Result<quinn::ClientConfig> {
+    build_client_config_with_verifier(Arc::new(FingerprintVerifier::with_policy(policy)))
+}
+
+fn build_client_config_with_verifier(
+    verifier: Arc<FingerprintVerifier>,
+) -> anyhow::Result<quinn::ClientConfig> {
     let provider = crypto_provider();
-    let verifier = Arc::new(FingerprintVerifier::new(expected_fingerprint));
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
@@ -62,5 +74,15 @@ pub fn bind_client_endpoint(
 ) -> anyhow::Result<quinn::Endpoint> {
     let mut endpoint = quinn::Endpoint::client(bind_addr)?;
     endpoint.set_default_client_config(build_client_config(expected_fingerprint)?);
+    Ok(endpoint)
+}
+
+/// Bind a client QUIC endpoint using a custom TLS fingerprint policy callback.
+pub fn bind_client_endpoint_with_policy(
+    bind_addr: SocketAddr,
+    policy: FingerprintCheckFn,
+) -> anyhow::Result<quinn::Endpoint> {
+    let mut endpoint = quinn::Endpoint::client(bind_addr)?;
+    endpoint.set_default_client_config(build_client_config_with_policy(policy)?);
     Ok(endpoint)
 }

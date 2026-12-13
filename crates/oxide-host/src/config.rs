@@ -1,7 +1,10 @@
 //! Host configuration persistence, interface binding helpers, and custom user store.
 
 use anyhow::Context;
-use oxide_protocol::{UserStore, DEFAULT_DISCOVERY_PORT, DEFAULT_PORT};
+use oxide_protocol::{
+    decode_hex, encode_hex, generate_self_signed, HostIdentity, UserStore, DEFAULT_DISCOVERY_PORT,
+    DEFAULT_PORT,
+};
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
@@ -35,6 +38,10 @@ pub struct HostConfig {
     pub audio_enabled: bool,
     #[serde(default)]
     pub test_audio: bool,
+    #[serde(default)]
+    pub tls_cert_hex: Option<String>,
+    #[serde(default)]
+    pub tls_key_hex: Option<String>,
     pub users: UserStore,
 }
 
@@ -52,6 +59,8 @@ impl Default for HostConfig {
             test_pattern: false,
             audio_enabled: true,
             test_audio: false,
+            tls_cert_hex: None,
+            tls_key_hex: None,
             users: UserStore::default(),
         }
     }
@@ -73,12 +82,48 @@ impl HostConfig {
         Ok(cfg)
     }
 
-    /// Save host config to disk as TOML.
+    /// Save host config to disk as TOML (restricting file mode on Unix since secrets are stored).
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
         let toml_text = toml::to_string_pretty(self)?;
         std::fs::write(path, toml_text)
             .with_context(|| format!("failed writing {}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
         Ok(())
+    }
+
+    /// Load the persistent TLS identity from config, or generate and save a new one.
+    pub fn load_or_create_identity(
+        &mut self,
+        config_path: &Path,
+        regen_cert: bool,
+    ) -> anyhow::Result<HostIdentity> {
+        if !regen_cert {
+            if let (Some(cert_hex), Some(key_hex)) = (&self.tls_cert_hex, &self.tls_key_hex) {
+                if let (Ok(cert_der), Ok(key_der)) = (decode_hex(cert_hex), decode_hex(key_hex)) {
+                    if let Ok(identity) = HostIdentity::from_der(cert_der, key_der) {
+                        if oxide_protocol::build_server_config(&identity).is_ok() {
+                            return Ok(identity);
+                        }
+                    }
+                }
+                tracing::warn!("stored host TLS identity invalid; regenerating certificate");
+            }
+        }
+
+        let mut sans = vec!["localhost".to_string(), "127.0.0.1".to_string()];
+        let bind_str = self.bind_ip.to_string();
+        if !self.bind_ip.is_unspecified() && !sans.contains(&bind_str) {
+            sans.push(bind_str);
+        }
+        let identity = generate_self_signed(sans)?;
+        self.tls_cert_hex = Some(encode_hex(identity.cert_der.as_ref()));
+        self.tls_key_hex = Some(encode_hex(&identity.key_der));
+        self.save(config_path)?;
+        Ok(identity)
     }
 
     pub fn socket_addr(&self) -> SocketAddr {

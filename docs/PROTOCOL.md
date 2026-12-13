@@ -14,13 +14,14 @@ Oxide-play runs over **QUIC (RFC 9000)** + **Unreliable QUIC Datagrams (RFC 9221
 
 ### Reliable Bidirectional Control Stream (Stream 0)
 1. `ClientHello`: Protocol version, client name, requested video codecs (H.264 / HEVC / AV1), audio support, max resolution/FPS, and client capabilities.
-2. `AuthChallenge` / `AuthResponse`: Username + Argon2id/challenge-response proof or one-time pairing token.
+2. `AuthChallenge` / `AuthResponse`: Username + Argon2id-verified password + HMAC-SHA256 `challenge_proof` binding the server's random 32-byte nonce inside the TLS 1.3 tunnel (protected by per-IP rate limiting).
 3. `SessionAccept` / `SessionReject`: Negotiated codec, encoder profile, display dimensions, virtual gamepad slots, and session ID.
 4. `ControlMessage`:
    - `RequestIdr` (client detected unrecoverable frame loss)
-   - `SetBitrate` / `SetFps`
+   - `SetBitrateKbps` (live manual or adaptive encoder bitrate control)
    - `GamepadConnect` / `GamepadDisconnect` (Xbox 360 / DS4)
    - `Ping` / `Pong` (RTT & jitter telemetry)
+   - `ClipboardText` (bidirectional host <-> client clipboard sync)
 
 ### Reliable Unidirectional Feedback Stream (Host → Client)
 - `GamepadRumble`: `(slot, large_motor, small_motor)`
@@ -34,7 +35,7 @@ Every datagram starts with a 1-byte `DatagramKind` tag:
 | Tag | Direction | Payload |
 |-----|-----------|---------|
 | `0x01` | Host → Client | `VideoSliceHeader` (frame_id, slice_idx, slice_count, fec_k, flags) + encoded NAL slice |
-| `0x02` | Host → Client | `AudioFrame` (seq, timestamp_us, opus_packet) |
+| `0x02` | Host → Client | `AudioFrame` (`sample_rate`, `seq`, 48 kHz stereo IMA-ADPCM packet) |
 | `0x10` | Client → Host | `MouseRelative` (seq, dx, dy, wheel_x, wheel_y, buttons_mask) |
 | `0x11` | Client → Host | `MouseAbsolute` (seq, x_norm_u16, y_norm_u16, buttons_mask) |
 | `0x12` | Client → Host | `KeyboardScancode` (seq, scancode, extended, pressed) |
