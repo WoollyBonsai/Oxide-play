@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Current Oxide-play protocol version.
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// Maximum serialized size for a single control message (64 KiB).
 const MAX_CONTROL_FRAME_BYTES: usize = 64 * 1024;
@@ -31,6 +31,7 @@ pub enum ControlMessage {
     ClientHello {
         protocol_version: u16,
         client_name: String,
+        username: String,
         supported_codecs: Vec<VideoCodec>,
         preferred_width: u32,
         preferred_height: u32,
@@ -38,11 +39,14 @@ pub enum ControlMessage {
     },
     AuthChallenge {
         nonce: [u8; 32],
+        salt_b64: String,
+        m_cost: u32,
+        t_cost: u32,
+        p_cost: u32,
     },
     AuthResponse {
         username: String,
-        password: String,
-        challenge_proof: [u8; 32],
+        client_proof: [u8; 32],
     },
     SessionAccept {
         session_id: u64,
@@ -50,6 +54,7 @@ pub enum ControlMessage {
         width: u32,
         height: u32,
         fps: u32,
+        server_proof: [u8; 32],
     },
     SessionReject {
         reason: String,

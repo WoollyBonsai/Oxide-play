@@ -1,8 +1,10 @@
 //! Single-port QUIC endpoint & transport tuning for low-latency remote gaming.
 
-use crate::tls::{crypto_provider, FingerprintCheckFn, FingerprintVerifier, HostIdentity};
+use crate::tls::{
+    crypto_provider, FingerprintCheckFn, FingerprintVerifier, HostIdentity, ObservedFingerprint,
+};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// QUIC Application-Layer Protocol Negotiation identifier.
@@ -85,4 +87,21 @@ pub fn bind_client_endpoint_with_policy(
     let mut endpoint = quinn::Endpoint::client(bind_addr)?;
     endpoint.set_default_client_config(build_client_config_with_policy(policy)?);
     Ok(endpoint)
+}
+
+/// Bind a client QUIC endpoint and return an `ObservedFingerprint` slot populated during TLS handshake.
+pub fn bind_client_endpoint_observed(
+    bind_addr: SocketAddr,
+    expected_fingerprint: Option<[u8; 32]>,
+    policy: Option<FingerprintCheckFn>,
+) -> anyhow::Result<(quinn::Endpoint, ObservedFingerprint)> {
+    let observed = Arc::new(Mutex::new(None));
+    let verifier = Arc::new(FingerprintVerifier::with_observer(
+        expected_fingerprint,
+        policy,
+        Arc::clone(&observed),
+    ));
+    let mut endpoint = quinn::Endpoint::client(bind_addr)?;
+    endpoint.set_default_client_config(build_client_config_with_verifier(verifier)?);
+    Ok((endpoint, observed))
 }

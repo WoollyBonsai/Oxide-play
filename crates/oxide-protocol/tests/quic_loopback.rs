@@ -1,8 +1,9 @@
 use oxide_protocol::{
-    bind_client_endpoint, build_server_config, compute_auth_proof, decode_input_datagram,
-    encode_input_datagram, generate_nonce, generate_self_signed, packetize_video_frame,
-    read_control_msg, verify_auth_proof, write_control_msg, ControlMessage, FrameReassembler,
-    InputDatagram, TouchContact, UserStore, VideoCodec, DEFAULT_FEC_GROUP_SIZE, DEFAULT_SHARD_SIZE,
+    bind_client_endpoint, bind_client_endpoint_observed, build_server_config,
+    compute_scram_client_proof, decode_input_datagram, encode_input_datagram, generate_nonce,
+    generate_self_signed, packetize_video_frame, read_control_msg, verify_scram_client_proof,
+    verify_server_proof, write_control_msg, ControlMessage, FrameReassembler, InputDatagram,
+    TouchContact, UserStore, VideoCodec, DEFAULT_FEC_GROUP_SIZE, DEFAULT_SHARD_SIZE,
     PROTOCOL_VERSION,
 };
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -30,29 +31,44 @@ async fn spawn_test_server(
                 let Ok((mut send, mut recv)) = conn.accept_bi().await else {
                     return;
                 };
-                let Ok(ControlMessage::ClientHello { .. }) = read_control_msg(&mut recv).await
+                let Ok(ControlMessage::ClientHello { username: hello_user, .. }) =
+                    read_control_msg(&mut recv).await
                 else {
                     return;
                 };
                 let nonce = generate_nonce().unwrap();
-                let _ = write_control_msg(&mut send, &ControlMessage::AuthChallenge { nonce }).await;
+                let (exists, record) = users.scram_record_or_dummy(&hello_user, &fp);
+                let _ = write_control_msg(
+                    &mut send,
+                    &ControlMessage::AuthChallenge {
+                        nonce,
+                        salt_b64: record.salt_b64.clone(),
+                        m_cost: record.m_cost,
+                        t_cost: record.t_cost,
+                        p_cost: record.p_cost,
+                    },
+                )
+                .await;
 
                 let Ok(ControlMessage::AuthResponse {
                     username,
-                    password,
-                    challenge_proof,
+                    client_proof,
                 }) = read_control_msg(&mut recv).await
                 else {
                     return;
                 };
 
-                let valid = verify_auth_proof(&nonce, &username, &password, &challenge_proof)
-                    && users.verify_user(&username, &password);
-                if !valid {
+                let server_proof_opt = if exists && username == hello_user {
+                    verify_scram_client_proof(&record, &username, &nonce, &fp, &client_proof)
+                } else {
+                    None
+                };
+
+                let Some(server_proof) = server_proof_opt else {
                     let _ = write_control_msg(
                         &mut send,
                         &ControlMessage::SessionReject {
-                            reason: "invalid credentials".into(),
+                            reason: "invalid username or password".into(),
                         },
                     )
                     .await;
@@ -63,7 +79,7 @@ async fn spawn_test_server(
                     )
                     .await;
                     return;
-                }
+                };
 
                 let _ = write_control_msg(
                     &mut send,
@@ -73,6 +89,7 @@ async fn spawn_test_server(
                         width: 1920,
                         height: 1080,
                         fps: 60,
+                        server_proof,
                     },
                 )
                 .await;
@@ -122,11 +139,13 @@ async fn spawn_test_server(
 async fn quic_loopback_auth_ping_and_datagram() -> anyhow::Result<()> {
     let mut store = UserStore::default();
     store.set_user("woolly", "hunter2")?;
-    let (addr, fp, server_task) = spawn_test_server(Arc::new(store)).await?;
+    let (addr, _fp, server_task) = spawn_test_server(Arc::new(store)).await?;
 
-    let client =
-        bind_client_endpoint(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), Some(fp))?;
+    // Connect without pre-sharing any fingerprint (zero-copy-paste auto-TOFU + channel-bound SCRAM!).
+    let (client, observed_fp) =
+        bind_client_endpoint_observed(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), None, None)?;
     let conn = client.connect(addr, "localhost")?.await?;
+    let peer_fp = observed_fp.lock().unwrap().expect("observed server cert fp");
     let (mut send, mut recv) = conn.open_bi().await?;
 
     write_control_msg(
@@ -134,6 +153,7 @@ async fn quic_loopback_auth_ping_and_datagram() -> anyhow::Result<()> {
         &ControlMessage::ClientHello {
             protocol_version: PROTOCOL_VERSION,
             client_name: "test-client".into(),
+            username: "woolly".into(),
             supported_codecs: vec![VideoCodec::H264],
             preferred_width: 1920,
             preferred_height: 1080,
@@ -142,30 +162,49 @@ async fn quic_loopback_auth_ping_and_datagram() -> anyhow::Result<()> {
     )
     .await?;
 
-    let nonce = match read_control_msg(&mut recv).await? {
-        ControlMessage::AuthChallenge { nonce } => nonce,
-        other => anyhow::bail!("expected AuthChallenge, got {other:?}"),
+    let ControlMessage::AuthChallenge {
+        nonce,
+        salt_b64,
+        m_cost,
+        t_cost,
+        p_cost,
+    } = read_control_msg(&mut recv).await?
+    else {
+        anyhow::bail!("expected AuthChallenge");
     };
+
+    let (client_proof, expected_srv_proof) = compute_scram_client_proof(
+        "hunter2",
+        "woolly",
+        &salt_b64,
+        m_cost,
+        t_cost,
+        p_cost,
+        &nonce,
+        &peer_fp,
+    )?;
 
     write_control_msg(
         &mut send,
         &ControlMessage::AuthResponse {
             username: "woolly".into(),
-            password: "hunter2".into(),
-            challenge_proof: compute_auth_proof(&nonce, "woolly", "hunter2"),
+            client_proof,
         },
     )
     .await?;
 
-    assert!(matches!(
-        read_control_msg(&mut recv).await?,
-        ControlMessage::SessionAccept {
-            width: 1920,
-            height: 1080,
-            fps: 60,
-            ..
-        }
-    ));
+    let ControlMessage::SessionAccept {
+        width,
+        height,
+        fps,
+        server_proof,
+        ..
+    } = read_control_msg(&mut recv).await?
+    else {
+        anyhow::bail!("expected SessionAccept");
+    };
+    assert_eq!((width, height, fps), (1920, 1080, 60));
+    assert!(verify_server_proof(&expected_srv_proof, &server_proof));
 
     write_control_msg(&mut send, &ControlMessage::Ping(12345)).await?;
     assert!(matches!(
@@ -183,7 +222,6 @@ async fn quic_loopback_auth_ping_and_datagram() -> anyhow::Result<()> {
     })?;
     conn.send_datagram(dgram)?;
 
-    // Receive and reassemble the video frame streamed from the server over QUIC datagrams.
     let mut reassembler = FrameReassembler::default();
     let frame = tokio::time::timeout(std::time::Duration::from_secs(2), async {
         loop {
@@ -198,7 +236,6 @@ async fn quic_loopback_auth_ping_and_datagram() -> anyhow::Result<()> {
     assert!(frame.is_keyframe);
     assert_eq!(frame.data.len(), 18_000);
 
-    // Also verify TouchFrame roundtrip encoding.
     let touch_bytes = encode_input_datagram(&InputDatagram::TouchFrame {
         seq: 9,
         contacts: vec![TouchContact {
@@ -223,9 +260,9 @@ async fn quic_loopback_auth_ping_and_datagram() -> anyhow::Result<()> {
 async fn quic_loopback_rejects_bad_password_and_bad_fingerprint() -> anyhow::Result<()> {
     let mut store = UserStore::default();
     store.set_user("woolly", "real-secret")?;
-    let (addr, fp, server_task) = spawn_test_server(Arc::new(store)).await?;
+    let (addr, _fp, server_task) = spawn_test_server(Arc::new(store)).await?;
 
-    // 1. Wrong TLS fingerprint must fail before app handshake.
+    // 1. Wrong explicit TLS fingerprint fails before app handshake.
     let bad_fp = [0xAAu8; 32];
     let bad_client = bind_client_endpoint(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -233,16 +270,18 @@ async fn quic_loopback_rejects_bad_password_and_bad_fingerprint() -> anyhow::Res
     )?;
     assert!(bad_client.connect(addr, "localhost")?.await.is_err());
 
-    // 2. Correct fingerprint + wrong password must return SessionReject.
-    let client =
-        bind_client_endpoint(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), Some(fp))?;
+    // 2. Wrong password fails SCRAM proof and returns SessionReject.
+    let (client, observed_fp) =
+        bind_client_endpoint_observed(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), None, None)?;
     let conn = client.connect(addr, "localhost")?.await?;
+    let peer_fp = observed_fp.lock().unwrap().unwrap();
     let (mut send, mut recv) = conn.open_bi().await?;
     write_control_msg(
         &mut send,
         &ControlMessage::ClientHello {
             protocol_version: PROTOCOL_VERSION,
             client_name: "bad-auth-client".into(),
+            username: "woolly".into(),
             supported_codecs: vec![VideoCodec::H264],
             preferred_width: 1920,
             preferred_height: 1080,
@@ -250,16 +289,31 @@ async fn quic_loopback_rejects_bad_password_and_bad_fingerprint() -> anyhow::Res
         },
     )
     .await?;
-    let bad_nonce = match read_control_msg(&mut recv).await? {
-        ControlMessage::AuthChallenge { nonce } => nonce,
-        other => anyhow::bail!("expected AuthChallenge, got {other:?}"),
+    let ControlMessage::AuthChallenge {
+        nonce,
+        salt_b64,
+        m_cost,
+        t_cost,
+        p_cost,
+    } = read_control_msg(&mut recv).await?
+    else {
+        anyhow::bail!("expected AuthChallenge");
     };
+    let (client_proof, _) = compute_scram_client_proof(
+        "wrong",
+        "woolly",
+        &salt_b64,
+        m_cost,
+        t_cost,
+        p_cost,
+        &nonce,
+        &peer_fp,
+    )?;
     write_control_msg(
         &mut send,
         &ControlMessage::AuthResponse {
             username: "woolly".into(),
-            password: "wrong".into(),
-            challenge_proof: compute_auth_proof(&bad_nonce, "woolly", "wrong"),
+            client_proof,
         },
     )
     .await?;

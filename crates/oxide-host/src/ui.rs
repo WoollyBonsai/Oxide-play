@@ -13,7 +13,7 @@ use tokio::sync::watch;
 pub fn run_host_ui(config: HostConfig, config_path: PathBuf) -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([700.0, 620.0])
+            .with_inner_size([700.0, 640.0])
             .with_min_inner_size([560.0, 480.0])
             .with_title("Oxide-play Host Control Panel"),
         ..Default::default()
@@ -56,6 +56,9 @@ struct HostUiApp {
     fingerprint_preview: String,
     new_user: String,
     new_password: String,
+    confirm_password: String,
+    show_passwords: bool,
+    auto_start_after_setup: bool,
     status_banner: String,
     stats: Arc<HostRuntimeStats>,
     server_handle: Option<RunningHostHandle>,
@@ -83,6 +86,20 @@ impl HostUiApp {
             .map(|s| s.to_string())
             .unwrap_or_default();
 
+        let default_user = if config.users.is_empty() {
+            std::env::var("USERNAME")
+                .or_else(|_| std::env::var("USER"))
+                .unwrap_or_else(|_| "player".into())
+        } else {
+            String::new()
+        };
+
+        let status_banner = if config.users.is_empty() {
+            "First-time setup: create a username & password to secure remote play.".into()
+        } else {
+            "Ready. Click Start Host to accept encrypted password-authenticated connections.".into()
+        };
+
         Self {
             config,
             config_path,
@@ -90,9 +107,12 @@ impl HostUiApp {
             bind_ip_text,
             broadcast_text,
             fingerprint_preview,
-            new_user: String::new(),
+            new_user: default_user,
             new_password: String::new(),
-            status_banner: "Configure a user & network interface, then click Start Host.".into(),
+            confirm_password: String::new(),
+            show_passwords: false,
+            auto_start_after_setup: true,
+            status_banner,
             stats: Arc::new(HostRuntimeStats::default()),
             server_handle: None,
         }
@@ -124,7 +144,7 @@ impl HostUiApp {
             return;
         }
         if self.config.users.is_empty() {
-            self.status_banner = "Add at least one user below before starting the host.".into();
+            self.status_banner = "Create a username and password first.".into();
             return;
         }
         if let Err(err) = self.apply_text_fields() {
@@ -174,6 +194,40 @@ impl HostUiApp {
         }
         self.status_banner = "Host stopped.".into();
     }
+
+    fn create_initial_credentials(&mut self) {
+        let user = self.new_user.trim().to_string();
+        if user.is_empty() {
+            self.status_banner = "Username cannot be empty.".into();
+            return;
+        }
+        if self.new_password.len() < 4 {
+            self.status_banner = "Password must be at least 4 characters.".into();
+            return;
+        }
+        if self.new_password != self.confirm_password {
+            self.status_banner = "Passwords do not match.".into();
+            return;
+        }
+
+        match self.config.users.set_user(&user, &self.new_password) {
+            Ok(()) => {
+                self.new_password.clear();
+                self.confirm_password.clear();
+                self.new_user.clear();
+                if let Err(err) = self.config.save(&self.config_path) {
+                    self.status_banner = format!("Failed saving credentials: {err}");
+                    return;
+                }
+                self.status_banner =
+                    format!("Created host login '{user}'. Clients only need this username & password.");
+                if self.auto_start_after_setup {
+                    self.start_server();
+                }
+            }
+            Err(err) => self.status_banner = format!("User error: {err}"),
+        }
+    }
 }
 
 impl eframe::App for HostUiApp {
@@ -199,6 +253,60 @@ impl eframe::App for HostUiApp {
                 ui.heading("Oxide-play Gaming Host");
                 ui.label("Single-port QUIC remote gaming server for Windows 11/10 (Home & Pro)");
                 ui.add_space(6.0);
+
+                if self.config.users.is_empty() {
+                    ui.group(|ui| {
+                        ui.heading("First-Time Setup: Create Login Credentials");
+                        ui.label(
+                            "Create the username and password that clients will enter to connect.\nAuthentication uses channel-bound SCRAM-Argon2id over TLS 1.3 (no fingerprint copy-pasting needed).",
+                        );
+                        ui.add_space(6.0);
+
+                        egui::Grid::new("first_time_setup_grid")
+                            .num_columns(2)
+                            .spacing([12.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.label("Username:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.new_user)
+                                        .desired_width(220.0),
+                                );
+                                ui.end_row();
+
+                                ui.label("Password:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.new_password)
+                                        .password(!self.show_passwords)
+                                        .desired_width(220.0),
+                                );
+                                ui.end_row();
+
+                                ui.label("Confirm Password:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.confirm_password)
+                                        .password(!self.show_passwords)
+                                        .desired_width(220.0),
+                                );
+                                ui.end_row();
+                            });
+
+                        ui.checkbox(&mut self.show_passwords, "Show passwords");
+                        ui.checkbox(
+                            &mut self.auto_start_after_setup,
+                            "Start hosting automatically after creating credentials",
+                        );
+                        ui.add_space(6.0);
+
+                        if ui
+                            .button(egui::RichText::new("  Create Credentials & Continue  ").strong())
+                            .clicked()
+                        {
+                            self.create_initial_credentials();
+                        }
+                        ui.small(&self.status_banner);
+                    });
+                    return;
+                }
 
                 ui.group(|ui| {
                     ui.horizontal(|ui| {
@@ -227,34 +335,6 @@ impl eframe::App for HostUiApp {
                         ui.label(format!("Last client: {peer}"));
                     }
                     ui.small(&self.status_banner);
-                });
-
-                ui.add_space(8.0);
-                ui.group(|ui| {
-                    ui.strong("TLS SHA-256 Fingerprint (Pin on Client)");
-                    ui.horizontal(|ui| {
-                        ui.monospace(&self.fingerprint_preview);
-                        if ui.button("Copy").clicked() {
-                            if let Ok(mut cb) = arboard::Clipboard::new() {
-                                let _ = cb.set_text(self.fingerprint_preview.clone());
-                                self.status_banner = "Copied TLS fingerprint to clipboard.".into();
-                            }
-                        }
-                        ui.add_enabled_ui(!is_running, |ui| {
-                            if ui.button("Regenerate Cert").clicked() {
-                                match self.config.load_or_create_identity(&self.config_path, true) {
-                                    Ok(id) => {
-                                        self.fingerprint_preview = id.fingerprint_hex();
-                                        self.status_banner =
-                                            "Generated & saved new TLS certificate.".into();
-                                    }
-                                    Err(err) => {
-                                        self.status_banner = format!("Cert error: {err}");
-                                    }
-                                }
-                            }
-                        });
-                    });
                 });
 
                 ui.add_space(8.0);
@@ -366,25 +446,21 @@ impl eframe::App for HostUiApp {
 
                     ui.add_space(8.0);
                     ui.group(|ui| {
-                        ui.strong("Authorized Users (Argon2id)");
+                        ui.strong("Authorized Users (SCRAM-Argon2id)");
                         let usernames: Vec<String> = self.config.users.users.keys().cloned().collect();
-                        if usernames.is_empty() {
-                            ui.label("No users configured yet.");
-                        } else {
-                            let mut remove_user: Option<String> = None;
-                            for u in usernames {
-                                ui.horizontal(|ui| {
-                                    ui.monospace(&u);
-                                    if ui.small_button("Remove").clicked() {
-                                        remove_user = Some(u);
-                                    }
-                                });
-                            }
-                            if let Some(u) = remove_user {
-                                self.config.users.users.remove(&u);
-                                let _ = self.config.save(&self.config_path);
-                                self.status_banner = format!("Removed user '{u}'.");
-                            }
+                        let mut remove_user: Option<String> = None;
+                        for u in &usernames {
+                            ui.horizontal(|ui| {
+                                ui.monospace(u);
+                                if usernames.len() > 1 && ui.small_button("Remove").clicked() {
+                                    remove_user = Some(u.clone());
+                                }
+                            });
+                        }
+                        if let Some(u) = remove_user {
+                            self.config.users.users.remove(&u);
+                            let _ = self.config.save(&self.config_path);
+                            self.status_banner = format!("Removed user '{u}'.");
                         }
 
                         ui.separator();
@@ -392,15 +468,16 @@ impl eframe::App for HostUiApp {
                             ui.label("User:");
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.new_user)
-                                    .desired_width(120.0),
+                                    .desired_width(110.0),
                             );
                             ui.label("Password:");
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.new_password)
-                                    .password(true)
-                                    .desired_width(140.0),
+                                    .password(!self.show_passwords)
+                                    .desired_width(130.0),
                             );
-                            if ui.button("Add / Update User").clicked() {
+                            ui.checkbox(&mut self.show_passwords, "Show");
+                            if ui.button("Add / Update").clicked() {
                                 match self
                                     .config
                                     .users
@@ -411,7 +488,7 @@ impl eframe::App for HostUiApp {
                                         self.new_password.clear();
                                         let _ = self.config.save(&self.config_path);
                                         self.status_banner =
-                                            format!("Saved Argon2id credentials for '{name}'.");
+                                            format!("Saved SCRAM-Argon2id login for '{name}'.");
                                     }
                                     Err(err) => self.status_banner = format!("User error: {err}"),
                                 }
@@ -419,6 +496,39 @@ impl eframe::App for HostUiApp {
                         });
                     });
                 });
+
+                ui.add_space(6.0);
+                egui::CollapsingHeader::new("Advanced: TLS Certificate Identity (Optional)")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.small(
+                            "Normal clients authenticate automatically using your username & password without needing this fingerprint.",
+                        );
+                        ui.horizontal(|ui| {
+                            ui.monospace(&self.fingerprint_preview);
+                            if ui.button("Copy").clicked() {
+                                if let Ok(mut cb) = arboard::Clipboard::new() {
+                                    let _ = cb.set_text(self.fingerprint_preview.clone());
+                                    self.status_banner = "Copied TLS fingerprint to clipboard.".into();
+                                }
+                            }
+                            ui.add_enabled_ui(!is_running, |ui| {
+                                if ui.button("Regenerate Cert").clicked() {
+                                    match self.config.load_or_create_identity(&self.config_path, true)
+                                    {
+                                        Ok(id) => {
+                                            self.fingerprint_preview = id.fingerprint_hex();
+                                            self.status_banner =
+                                                "Generated & saved new TLS certificate.".into();
+                                        }
+                                        Err(err) => {
+                                            self.status_banner = format!("Cert error: {err}");
+                                        }
+                                    }
+                                }
+                            });
+                        });
+                    });
 
                 ui.add_space(6.0);
                 ui.small(

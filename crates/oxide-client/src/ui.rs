@@ -1,7 +1,7 @@
 //! Lightweight native Rust (`eframe`/`egui`) launcher UI for `oxide-client`.
 
 use crate::decoder::DecoderPreference;
-use crate::known_hosts::KnownHosts;
+use crate::known_hosts::{ClientProfiles, KnownHosts};
 use crate::{discover_hosts, CodecPreference};
 use eframe::egui;
 use oxide_protocol::{DiscoveryBeacon, DEFAULT_DISCOVERY_PORT, DEFAULT_PORT};
@@ -12,8 +12,8 @@ use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UiTrustChoice {
-    PinnedOrKnown,
-    TrustNew,
+    AutoPasswordAuth,
+    StrictKnownHostsOrPin,
     InsecureTofu,
 }
 
@@ -44,6 +44,7 @@ struct ClientUiApp {
     port: u16,
     username: String,
     password: String,
+    show_password: bool,
     fingerprint: String,
     trust_choice: UiTrustChoice,
     decoder_pref: DecoderPreference,
@@ -53,6 +54,7 @@ struct ClientUiApp {
     broadcast_target: String,
     discovered: Vec<(SocketAddr, DiscoveryBeacon)>,
     known_hosts: KnownHosts,
+    profiles: ClientProfiles,
     scanning: bool,
     streaming: bool,
     status_banner: String,
@@ -64,13 +66,30 @@ impl ClientUiApp {
     fn new() -> Self {
         let (bg_tx, bg_rx) = mpsc::channel();
         let known_hosts = KnownHosts::load(&KnownHosts::default_path());
+        let profiles = ClientProfiles::load(&ClientProfiles::default_path());
+
+        let host = if profiles.last_host.is_empty() {
+            "127.0.0.1".into()
+        } else {
+            profiles.last_host.clone()
+        };
+        let port = profiles.last_port.unwrap_or(DEFAULT_PORT);
+        let username = if profiles.default_username.is_empty() {
+            std::env::var("USER")
+                .or_else(|_| std::env::var("USERNAME"))
+                .unwrap_or_else(|_| "player".into())
+        } else {
+            profiles.default_username.clone()
+        };
+
         Self {
-            host: "127.0.0.1".into(),
-            port: DEFAULT_PORT,
-            username: "woolly".into(),
+            host,
+            port,
+            username,
             password: String::new(),
+            show_password: false,
             fingerprint: String::new(),
-            trust_choice: UiTrustChoice::PinnedOrKnown,
+            trust_choice: UiTrustChoice::AutoPasswordAuth,
             decoder_pref: DecoderPreference::Auto,
             codec_pref: CodecPreference::Auto,
             enable_audio: true,
@@ -78,12 +97,23 @@ impl ClientUiApp {
             broadcast_target: format!("255.255.255.255:{DEFAULT_DISCOVERY_PORT}"),
             discovered: Vec::new(),
             known_hosts,
+            profiles,
             scanning: false,
             streaming: false,
-            status_banner: "Scan your LAN or enter host IP + credentials, then click Connect & Play.".into(),
+            status_banner:
+                "Scan LAN or enter host IP + your username & password, then click Connect & Play."
+                    .into(),
             bg_tx,
             bg_rx,
         }
+    }
+
+    fn save_profile(&mut self) {
+        self.profiles.default_username = self.username.trim().to_string();
+        self.profiles.last_host = self.host.trim().to_string();
+        self.profiles.last_port = Some(self.port);
+        self.profiles.setup_completed = true;
+        let _ = self.profiles.save(&ClientProfiles::default_path());
     }
 
     fn start_scan(&mut self) {
@@ -114,10 +144,15 @@ impl ClientUiApp {
         if self.streaming {
             return;
         }
-        if self.host.trim().is_empty() || self.username.trim().is_empty() || self.password.is_empty() {
-            self.status_banner = "Host, username, and password are required.".into();
+        if self.host.trim().is_empty()
+            || self.username.trim().is_empty()
+            || self.password.is_empty()
+        {
+            self.status_banner = "Host IP, username, and password are required.".into();
             return;
         }
+
+        self.save_profile();
 
         let exe = match std::env::current_exe() {
             Ok(p) => p,
@@ -155,14 +190,15 @@ impl ClientUiApp {
             cmd.arg("--lock-mouse");
         }
 
-        let fp_trimmed = self.fingerprint.trim();
-        if !fp_trimmed.is_empty() {
-            cmd.args(["--fingerprint", fp_trimmed]);
-        }
         match self.trust_choice {
-            UiTrustChoice::PinnedOrKnown => {}
-            UiTrustChoice::TrustNew => {
-                cmd.arg("--trust");
+            UiTrustChoice::AutoPasswordAuth => {}
+            UiTrustChoice::StrictKnownHostsOrPin => {
+                let fp_trimmed = self.fingerprint.trim();
+                if !fp_trimmed.is_empty() {
+                    cmd.args(["--fingerprint", fp_trimmed]);
+                } else {
+                    cmd.arg("--strict-pin");
+                }
             }
             UiTrustChoice::InsecureTofu => {
                 cmd.arg("--insecure-tofu");
@@ -172,7 +208,11 @@ impl ClientUiApp {
         cmd.stdout(Stdio::null()).stderr(Stdio::piped());
 
         self.streaming = true;
-        self.status_banner = format!("Connecting to {}:{}...", self.host.trim(), self.port);
+        self.status_banner = format!(
+            "Connecting & verifying password over TLS 1.3 with {}:{}...",
+            self.host.trim(),
+            self.port
+        );
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {
             let outcome = match cmd.output() {
@@ -203,7 +243,7 @@ impl eframe::App for ClientUiApp {
                     self.status_banner = if list.is_empty() {
                         "No Oxide-play hosts responded on LAN.".into()
                     } else {
-                        format!("Found {} host(s) on LAN.", list.len())
+                        format!("Found {} host(s) on LAN. Click one to select it.", list.len())
                     };
                     self.discovered = list;
                 }
@@ -219,7 +259,7 @@ impl eframe::App for ClientUiApp {
                 BgEvent::SessionEnded(Err(err)) => {
                     self.streaming = false;
                     self.known_hosts = KnownHosts::load(&KnownHosts::default_path());
-                    self.status_banner = format!("Connection error: {err}");
+                    self.status_banner = format!("Connection failed: {err}");
                 }
             }
         }
@@ -229,8 +269,34 @@ impl eframe::App for ClientUiApp {
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.heading("Oxide-play Remote Gaming Client");
-                ui.label("Single-port QUIC streaming with GPU YUV shaders & hardware video decode");
+                ui.label("Single-port QUIC streaming with encrypted channel-bound password login");
                 ui.add_space(6.0);
+
+                if !self.profiles.setup_completed {
+                    ui.group(|ui| {
+                        ui.strong("Welcome! Set Your Default Username");
+                        ui.small(
+                            "Enter the username configured on your Windows host (we remember your username & last host locally, never your password).",
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label("Default Username:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.username)
+                                    .desired_width(180.0),
+                            );
+                            if ui.button("Save Default").clicked() && !self.username.trim().is_empty()
+                            {
+                                self.save_profile();
+                                self.status_banner = "Saved default client username.".into();
+                            }
+                            if ui.small_button("Dismiss").clicked() {
+                                self.profiles.setup_completed = true;
+                                let _ = self.profiles.save(&ClientProfiles::default_path());
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
+                }
 
                 ui.group(|ui| {
                     ui.strong("LAN Host Discovery");
@@ -262,9 +328,10 @@ impl eframe::App for ClientUiApp {
                                 self.host = peer.ip().to_string();
                                 self.port = beacon.game_port;
                                 self.fingerprint = beacon.fingerprint_hex.clone();
-                                self.trust_choice = UiTrustChoice::PinnedOrKnown;
-                                self.status_banner =
-                                    format!("Selected discovered host {}", beacon.host_name);
+                                self.status_banner = format!(
+                                    "Selected {} — enter your password and click Connect & Play.",
+                                    beacon.host_name
+                                );
                             }
                         }
                     }
@@ -272,7 +339,7 @@ impl eframe::App for ClientUiApp {
 
                 ui.add_space(8.0);
                 ui.group(|ui| {
-                    ui.strong("Host Connection & Authentication");
+                    ui.strong("Host Connection & Password Login");
                     egui::Grid::new("client_conn_grid")
                         .num_columns(2)
                         .spacing([12.0, 6.0])
@@ -296,38 +363,13 @@ impl eframe::App for ClientUiApp {
                             ui.end_row();
 
                             ui.label("Password:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.password)
-                                    .password(true)
-                                    .desired_width(210.0),
-                            );
-                            ui.end_row();
-
-                            ui.label("TLS Fingerprint (SHA-256):");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.fingerprint)
-                                    .hint_text("Optional if saved in known_hosts or --trust")
-                                    .desired_width(420.0),
-                            );
-                            ui.end_row();
-
-                            ui.label("Certificate Policy:");
                             ui.horizontal(|ui| {
-                                ui.radio_value(
-                                    &mut self.trust_choice,
-                                    UiTrustChoice::PinnedOrKnown,
-                                    "Strict / Known Hosts",
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.password)
+                                        .password(!self.show_password)
+                                        .desired_width(210.0),
                                 );
-                                ui.radio_value(
-                                    &mut self.trust_choice,
-                                    UiTrustChoice::TrustNew,
-                                    "Trust & Pin First Connect",
-                                );
-                                ui.radio_value(
-                                    &mut self.trust_choice,
-                                    UiTrustChoice::InsecureTofu,
-                                    "Insecure TOFU (Dev)",
-                                );
+                                ui.checkbox(&mut self.show_password, "Show");
                             });
                             ui.end_row();
                         });
@@ -380,7 +422,7 @@ impl eframe::App for ClientUiApp {
                 if !self.known_hosts.hosts.is_empty() {
                     ui.add_space(8.0);
                     ui.group(|ui| {
-                        ui.strong("Saved Known Hosts");
+                        ui.strong("Recent Verified Hosts");
                         let entries: Vec<(String, String)> = self
                             .known_hosts
                             .hosts
@@ -391,7 +433,7 @@ impl eframe::App for ClientUiApp {
                         for (addr, fp) in entries {
                             ui.horizontal(|ui| {
                                 ui.monospace(&addr);
-                                if ui.small_button("Load").clicked() {
+                                if ui.small_button("Select").clicked() {
                                     if let Some((h, p)) = addr.rsplit_once(':') {
                                         self.host = h.to_string();
                                         if let Ok(port) = p.parse::<u16>() {
@@ -401,7 +443,6 @@ impl eframe::App for ClientUiApp {
                                         self.host = addr.clone();
                                     }
                                     self.fingerprint = fp.clone();
-                                    self.trust_choice = UiTrustChoice::PinnedOrKnown;
                                 }
                                 if ui.small_button("Forget").clicked() {
                                     forget_key = Some(addr);
@@ -414,6 +455,40 @@ impl eframe::App for ClientUiApp {
                         }
                     });
                 }
+
+                ui.add_space(6.0);
+                egui::CollapsingHeader::new("Advanced Security (Optional Fingerprint Pinning)")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.small(
+                            "Default mode uses TLS 1.3 + channel-bound SCRAM mutual password verification automatically—no manual fingerprint needed.",
+                        );
+                        ui.horizontal(|ui| {
+                            ui.radio_value(
+                                &mut self.trust_choice,
+                                UiTrustChoice::AutoPasswordAuth,
+                                "Automatic (SCRAM Channel-Bound)",
+                            );
+                            ui.radio_value(
+                                &mut self.trust_choice,
+                                UiTrustChoice::StrictKnownHostsOrPin,
+                                "Strict Pin",
+                            );
+                            ui.radio_value(
+                                &mut self.trust_choice,
+                                UiTrustChoice::InsecureTofu,
+                                "Ignore Pin",
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Optional SHA-256 Pin:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.fingerprint)
+                                    .hint_text("Leave empty unless using Strict Pin")
+                                    .desired_width(420.0),
+                            );
+                        });
+                    });
 
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {

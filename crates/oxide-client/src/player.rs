@@ -8,9 +8,9 @@ use crate::{CodecPreference, TrustMode};
 use gilrs::ff::{BaseEffect, BaseEffectType, Effect, EffectBuilder, Replay, Ticks};
 use gilrs::{EventType, GamepadId, Gilrs};
 use oxide_protocol::{
-    compute_auth_proof, decode_audio_datagram, encode_input_datagram, read_control_msg,
-    write_control_msg, ControlMessage, DatagramKind, FrameReassembler, GamepadKind, InputDatagram,
-    TouchContact, VideoCodec, PROTOCOL_VERSION,
+    decode_audio_datagram, encode_input_datagram, read_control_msg, write_control_msg,
+    ControlMessage, DatagramKind, FrameReassembler, GamepadKind, InputDatagram, TouchContact,
+    VideoCodec,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex};
@@ -89,54 +89,24 @@ pub fn run_live_player(
         .build()?;
 
     let (endpoint, conn, send_stream, recv_stream, codec, stream_w, stream_h) = rt.block_on(async {
-        let (endpoint, conn) = crate::connect_quic(&host, port, trust_mode).await?;
+        let (endpoint, conn, peer_fp) = crate::connect_quic(&host, port, trust_mode).await?;
         let (mut send, mut recv) = conn.open_bi().await?;
-        write_control_msg(
+        let (session_id, codec, width, height, fps) = crate::authenticate_session(
             &mut send,
-            &ControlMessage::ClientHello {
-                protocol_version: PROTOCOL_VERSION,
-                client_name: "oxide-client-player".into(),
-                supported_codecs,
-                preferred_width: 1920,
-                preferred_height: 1080,
-                preferred_fps: 60,
-            },
+            &mut recv,
+            &host,
+            port,
+            trust_mode,
+            &peer_fp,
+            "oxide-client-player",
+            &username,
+            &password,
+            supported_codecs,
         )
         .await?;
-
-        let nonce = match read_control_msg(&mut recv).await? {
-            ControlMessage::AuthChallenge { nonce } => nonce,
-            other => anyhow::bail!("expected AuthChallenge, got {other:?}"),
-        };
-
-        let challenge_proof = compute_auth_proof(&nonce, &username, &password);
-        write_control_msg(
-            &mut send,
-            &ControlMessage::AuthResponse {
-                username,
-                password,
-                challenge_proof,
-            },
-        )
-        .await?;
-
-        match read_control_msg(&mut recv).await? {
-            ControlMessage::SessionAccept {
-                session_id,
-                codec,
-                width,
-                height,
-                fps,
-            } => {
-                info!(session_id, ?codec, width, height, fps, "live stream session accepted");
-                write_control_msg(&mut send, &ControlMessage::RequestIdr).await?;
-                Ok::<_, anyhow::Error>((endpoint, conn, send, recv, codec, width, height))
-            }
-            ControlMessage::SessionReject { reason } => {
-                anyhow::bail!("host rejected session: {reason}");
-            }
-            other => anyhow::bail!("unexpected handshake message: {other:?}"),
-        }
+        info!(session_id, ?codec, width, height, fps, "live stream session accepted");
+        write_control_msg(&mut send, &ControlMessage::RequestIdr).await?;
+        Ok::<_, anyhow::Error>((endpoint, conn, send, recv, codec, width, height))
     })?;
 
     let frame_slot = Arc::clone(&latest_frame);

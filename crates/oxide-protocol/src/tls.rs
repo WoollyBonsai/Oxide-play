@@ -4,7 +4,7 @@ use ring::digest::{digest, SHA256};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, Error as RustlsError, SignatureScheme};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Generated host TLS certificate, private key, and SHA-256 fingerprint.
 #[derive(Debug, Clone)]
@@ -127,10 +127,14 @@ pub(crate) fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
 /// Callback invoked during TLS handshake with the server's SHA-256 cert fingerprint.
 pub type FingerprintCheckFn = Arc<dyn Fn(&[u8; 32]) -> Result<(), String> + Send + Sync>;
 
+/// Shared slot populated with the server certificate's SHA-256 fingerprint during TLS handshake.
+pub type ObservedFingerprint = Arc<Mutex<Option<[u8; 32]>>>;
+
 /// TLS server certificate verifier supporting explicit SHA-256 pinning, custom policy, or TOFU.
 pub(crate) struct FingerprintVerifier {
     expected_fingerprint: Option<[u8; 32]>,
     policy: Option<FingerprintCheckFn>,
+    observed: Option<ObservedFingerprint>,
     provider: Arc<rustls::crypto::CryptoProvider>,
 }
 
@@ -148,6 +152,7 @@ impl FingerprintVerifier {
         Self {
             expected_fingerprint,
             policy: None,
+            observed: None,
             provider: crypto_provider(),
         }
     }
@@ -156,6 +161,20 @@ impl FingerprintVerifier {
         Self {
             expected_fingerprint: None,
             policy: Some(policy),
+            observed: None,
+            provider: crypto_provider(),
+        }
+    }
+
+    pub fn with_observer(
+        expected_fingerprint: Option<[u8; 32]>,
+        policy: Option<FingerprintCheckFn>,
+        observed: ObservedFingerprint,
+    ) -> Self {
+        Self {
+            expected_fingerprint,
+            policy,
+            observed: Some(observed),
             provider: crypto_provider(),
         }
     }
@@ -184,6 +203,9 @@ impl ServerCertVerifier for FingerprintVerifier {
             if let Err(reason) = policy(&actual) {
                 return Err(RustlsError::General(reason));
             }
+        }
+        if let Some(obs) = &self.observed {
+            *obs.lock().unwrap() = Some(actual);
         }
         Ok(ServerCertVerified::assertion())
     }

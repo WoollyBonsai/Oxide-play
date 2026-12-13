@@ -13,9 +13,9 @@ Oxide-play runs over **QUIC (RFC 9000)** + **Unreliable QUIC Datagrams (RFC 9221
 ## 2. Channel & Stream Layout
 
 ### Reliable Bidirectional Control Stream (Stream 0)
-1. `ClientHello`: Protocol version, client name, requested video codecs (H.264 / HEVC / AV1), audio support, max resolution/FPS, and client capabilities.
-2. `AuthChallenge` / `AuthResponse`: Username + Argon2id-verified password + HMAC-SHA256 `challenge_proof` binding the server's random 32-byte nonce inside the TLS 1.3 tunnel (protected by per-IP rate limiting).
-3. `SessionAccept` / `SessionReject`: Negotiated codec, encoder profile, display dimensions, virtual gamepad slots, and session ID.
+1. `ClientHello`: Protocol version, client name, username, requested video codecs (H.264 / HEVC / AV1), max resolution/FPS, and client capabilities.
+2. `AuthChallenge` / `AuthResponse`: Channel-bound SCRAM-Argon2id mutual authentication inside TLS 1.3 (`AuthChallenge` sends random 32-byte `nonce` + Argon2id salt & cost params; client derives `ClientKey`, `StoredKey`, `ServerKey` via Argon2id and sends `client_proof = ClientKey XOR HMAC(StoredKey, nonce || server_cert_fp || username)`; protected by per-IP rate limiting).
+3. `SessionAccept` / `SessionReject`: Negotiated codec, encoder profile, display dimensions, virtual gamepad slots, session ID, and `server_proof` (client verifies host identity without ever copy-pasting TLS fingerprints).
 4. `ControlMessage`:
    - `RequestIdr` (client detected unrecoverable frame loss)
    - `SetBitrateKbps` (live manual or adaptive encoder bitrate control)

@@ -12,8 +12,8 @@
 - **Single-Port QUIC Transport**: Multiplexes reliable control/auth streams and unreliable zero-head-of-line-blocking datagrams (video slices, audio frames, 1000Hz input) over **one configurable UDP port**.
 - **Full Network Flexibility**: Bind to any network adapter, LAN IP, VPN (Tailscale/ZeroTier), or `0.0.0.0` with custom port selection and optional LAN discovery.
 - **Custom Authentication**: Independent Argon2id-hashed credentials and pairing — no Microsoft Account / Windows Hello / NLA lock-in.
-- **Graphical Host Control Panel & Client Launcher (`--ui`)**: Double-clicking `oxide-host.exe` or `oxide-client.exe` (or passing `--ui`) launches a lightweight native Rust (`egui` + `wgpu`) UI for zero-overhead adapter/port/FPS/bitrate configuration, Argon2id user management, persistent TLS fingerprint copy/regen, LAN scanning, and 1-click `--play` launch.
-- **Hardened Auth & Identity**: Persistent host TLS certificate/fingerprint across restarts, challenge-nonce HMAC binding (`challenge_proof`), Argon2id credential hashing, per-IP brute-force backoff, hidden password prompt, and SSH-style `known_hosts.toml` pinning (`--trust`).
+- **Graphical Host Control Panel & Client Launcher (`--ui`)**: Double-clicking `oxide-host.exe` or `oxide-client.exe` (or passing `--ui`) launches a lightweight native Rust (`egui` + `wgpu`) UI. First-time launch on the host prompts you to create a username & password, and clients connect directly with just IP + username + password (no fingerprint copy-pasting needed).
+- **Zero-Copy-Paste Channel-Bound Mutual Auth**: Inside the TLS 1.3 tunnel, clients authenticate with **SCRAM-Argon2id bound to the server's TLS certificate fingerprint** (`server_proof` + `client_proof`). Neither the raw password nor recoverable proof key ever leaves the client, active MITM proxies fail authentication cleanly, and verified hosts auto-pin into `known_hosts.toml` (with per-IP brute-force backoff on the host).
 - **Gaming-First Pipeline**:
   - **Zero-Copy Screen Capture**: DXGI Desktop Duplication (`IDXGIOutputDuplication`).
   - **Hardware Video Encoding & Decoding**: D3D11 GPU color conversion + Media Foundation H.264/HEVC (NVENC, AMD AMF, Intel QuickSync) with adaptive/live bitrate (`F6`/`F7`) & software fallback; client uses `wgpu` WGSL YUV/NV12 GPU shaders with aspect-ratio letterboxing and hardware decode (`gpu-video` Vulkan Video/VideoToolbox + Windows Media Foundation DXVA) with `OpenH264` fallback (`--decoder auto|hw|sw`).
@@ -49,17 +49,17 @@ The `bin/` folder contains standalone 64-bit Windows binaries (`oxide-host.exe` 
 - **Optional Video Playback**: [VLC](https://www.videolan.org/) or `ffplay` (FFmpeg) to play back `test_capture.h264`.
 
 ### Graphical Launcher & Control Panel (Recommended)
-- **Windows Host**: Double-click `bin\oxide-host.exe` (or run `cargo run --release -p oxide-host -- --ui`) to add users, pick network adapter/FPS/bitrate, copy your permanent TLS fingerprint, and click **Start Host**.
-- **Client (Windows / Linux)**: Double-click `bin\oxide-client.exe` (or run `cargo run --release -p oxide-client -- --ui`) to scan LAN hosts, enter credentials, configure HW/SW decoding & codec (`H.264` / `HEVC`), and click **Connect & Play**.
+- **Windows Host**: Double-click `bin\oxide-host.exe` (or run `cargo run --release -p oxide-host -- --ui`). On first launch, create your host username & password, pick adapter/FPS/bitrate, and click **Start Host**.
+- **Client (Windows / Linux)**: Double-click `bin\oxide-client.exe` (or run `cargo run --release -p oxide-client -- --ui`) to scan LAN hosts, enter your username & password (no fingerprint copy-pasting needed!), configure HW/SW decoding & codec (`H.264` / `HEVC`), and click **Connect & Play**.
 
 ### Live Interactive Windowed Player (`--play`)
 Discover hosts on your LAN (`oxide-client --discover` or `--discover-target 192.168.122.255:48011`), then launch the live player from Linux or Windows:
 ```bash
 cargo run --release -p oxide-client -- \
   --host <WINDOWS_IP> --port 48010 \
-  --user woolly --trust --play
+  --user woolly --play
 ```
-*(Omitting `--password` prompts securely without echo; `--trust` saves the host's SHA-256 fingerprint to `known_hosts.toml` on first connect and blocks MITM changes afterward.)*
+*(Omitting `--password` prompts securely without echo; authentication uses TLS 1.3 + channel-bound SCRAM-Argon2id automatically with zero fingerprint prompts.)*
 - **`F6` / `F7`**: Decrease / increase target encoder bitrate (`-5 / +5 Mbps`).
 - **`F8`**: Toggle **FPS Relative Mouse Lock** vs normal desktop cursor.
 - **`F9`**: Request instant keyframe (`RequestIdr`).

@@ -12,8 +12,8 @@ pub use audio::{
     decode_audio_datagram, AudioFrameHeader, StereoAdpcmEncoder, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE,
 };
 pub use auth::{
-    compute_auth_proof, generate_nonce, hash_password, verify_auth_proof, verify_password,
-    UserStore,
+    compute_scram_client_proof, derive_salted_password, generate_nonce, verify_scram_client_proof,
+    verify_server_proof, ScramRecord, UserStore,
 };
 pub use discovery::{
     decode_discovery_msg, encode_discovery_msg, DiscoveryBeacon, DiscoveryMessage,
@@ -26,12 +26,12 @@ pub use messages::{
 };
 pub use tls::{
     decode_hex, encode_hex, format_fingerprint, generate_self_signed, parse_fingerprint_hex,
-    sha256_cert_fingerprint, FingerprintCheckFn, HostIdentity,
+    sha256_cert_fingerprint, FingerprintCheckFn, HostIdentity, ObservedFingerprint,
 };
 pub use transport::{
-    bind_client_endpoint, bind_client_endpoint_with_policy, build_client_config,
-    build_client_config_with_policy, build_server_config, gaming_transport_config, ALPN_PROTOCOL,
-    DEFAULT_PORT,
+    bind_client_endpoint, bind_client_endpoint_observed, bind_client_endpoint_with_policy,
+    build_client_config, build_client_config_with_policy, build_server_config,
+    gaming_transport_config, ALPN_PROTOCOL, DEFAULT_PORT,
 };
 pub use video::{
     decode_slice_datagram, encode_slice_datagram, packetize_video_frame, FrameReassembler,
@@ -86,13 +86,46 @@ mod tests {
     }
 
     #[test]
-    fn auth_challenge_proof_binds_nonce_and_credentials() {
+    fn scram_channel_binding_prevents_mitm_and_verifies_server() {
+        let mut store = UserStore::default();
+        store.set_user("woolly", "hunter2").unwrap();
+        let (_, rec) = store.scram_record_or_dummy("woolly", b"host-key");
         let nonce = [0x42u8; 32];
-        let proof = compute_auth_proof(&nonce, "woolly", "hunter2");
-        assert!(verify_auth_proof(&nonce, "woolly", "hunter2", &proof));
-        assert!(!verify_auth_proof(&[0x43u8; 32], "woolly", "hunter2", &proof));
-        assert!(!verify_auth_proof(&nonce, "woolly", "wrong", &proof));
-        assert!(!verify_auth_proof(&nonce, "other", "hunter2", &proof));
+        let real_fp = [0x11u8; 32];
+        let mitm_fp = [0x22u8; 32];
+
+        let (proof, expected_srv) = compute_scram_client_proof(
+            "hunter2",
+            "woolly",
+            &rec.salt_b64,
+            rec.m_cost,
+            rec.t_cost,
+            rec.p_cost,
+            &nonce,
+            &real_fp,
+        )
+        .unwrap();
+
+        let srv_proof = verify_scram_client_proof(&rec, "woolly", &nonce, &real_fp, &proof)
+            .expect("valid channel-bound SCRAM proof");
+        assert!(verify_server_proof(&expected_srv, &srv_proof));
+
+        // Active MITM presenting a different TLS cert causes client_proof to fail verification.
+        assert!(verify_scram_client_proof(&rec, "woolly", &nonce, &mitm_fp, &proof).is_none());
+
+        // Wrong password fails.
+        let (bad_proof, _) = compute_scram_client_proof(
+            "wrong",
+            "woolly",
+            &rec.salt_b64,
+            rec.m_cost,
+            rec.t_cost,
+            rec.p_cost,
+            &nonce,
+            &real_fp,
+        )
+        .unwrap();
+        assert!(verify_scram_client_proof(&rec, "woolly", &nonce, &real_fp, &bad_proof).is_none());
     }
 
     #[test]

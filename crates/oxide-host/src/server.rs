@@ -7,9 +7,9 @@ use crate::platform::{
 };
 use oxide_protocol::{
     build_server_config, decode_input_datagram, generate_nonce, packetize_video_frame,
-    read_control_msg, verify_auth_proof, write_control_msg, ControlMessage, DiscoveryBeacon,
-    InputDatagram, StereoAdpcmEncoder, UserStore, AUDIO_SAMPLE_RATE, DEFAULT_FEC_GROUP_SIZE,
-    DEFAULT_SHARD_SIZE, PROTOCOL_VERSION,
+    read_control_msg, verify_scram_client_proof, write_control_msg, ControlMessage,
+    DiscoveryBeacon, InputDatagram, StereoAdpcmEncoder, UserStore, AUDIO_SAMPLE_RATE,
+    DEFAULT_FEC_GROUP_SIZE, DEFAULT_SHARD_SIZE, PROTOCOL_VERSION,
 };
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
@@ -95,6 +95,7 @@ pub async fn run_host_with_shutdown(
 
     let identity = config.load_or_create_identity(config_path, regen_cert)?;
     let fingerprint = identity.fingerprint_hex();
+    let host_cert_fp = identity.fingerprint;
     let server_cfg = build_server_config(&identity)?;
     let endpoint = quinn::Endpoint::server(server_cfg, config.socket_addr())?;
 
@@ -155,8 +156,16 @@ pub async fn run_host_with_shutdown(
                 let cfg = config.clone();
                 let stats_sess = Arc::clone(&stats);
                 tokio::spawn(async move {
-                    if let Err(err) =
-                        handle_connection(incoming, users, backend, rate_limiter, cfg, stats_sess).await
+                    if let Err(err) = handle_connection(
+                        incoming,
+                        users,
+                        backend,
+                        rate_limiter,
+                        cfg,
+                        host_cert_fp,
+                        stats_sess,
+                    )
+                    .await
                     {
                         warn!(error = %err, "client session ended with error");
                     }
@@ -180,6 +189,7 @@ async fn handle_connection(
     backend: Arc<dyn PlatformBackend>,
     rate_limiter: Arc<AuthRateLimiter>,
     cfg: HostConfig,
+    host_cert_fp: [u8; 32],
     stats: Arc<HostRuntimeStats>,
 ) -> anyhow::Result<()> {
     let conn = incoming.await?;
@@ -188,10 +198,11 @@ async fn handle_connection(
 
     let (mut send, mut recv) = conn.accept_bi().await?;
     let hello = read_control_msg(&mut recv).await?;
-    let (client_name, codecs) = match hello {
+    let (client_name, hello_user, codecs) = match hello {
         ControlMessage::ClientHello {
             protocol_version,
             client_name,
+            username,
             supported_codecs,
             ..
         } => {
@@ -207,7 +218,7 @@ async fn handle_connection(
                 .await?;
                 return Ok(());
             }
-            (client_name, supported_codecs)
+            (client_name, username, supported_codecs)
         }
         other => anyhow::bail!("expected ClientHello, got {other:?}"),
     };
@@ -231,26 +242,40 @@ async fn handle_connection(
     }
 
     let nonce = generate_nonce()?;
-    write_control_msg(&mut send, &ControlMessage::AuthChallenge { nonce }).await?;
+    let (user_exists, record) = users.scram_record_or_dummy(&hello_user, &host_cert_fp);
+    write_control_msg(
+        &mut send,
+        &ControlMessage::AuthChallenge {
+            nonce,
+            salt_b64: record.salt_b64.clone(),
+            m_cost: record.m_cost,
+            t_cost: record.t_cost,
+            p_cost: record.p_cost,
+        },
+    )
+    .await?;
 
-    let (username, password, challenge_proof) = match read_control_msg(&mut recv).await? {
+    let (username, client_proof) = match read_control_msg(&mut recv).await? {
         ControlMessage::AuthResponse {
             username,
-            password,
-            challenge_proof,
-        } => (username, password, challenge_proof),
+            client_proof,
+        } => (username, client_proof),
         other => anyhow::bail!("expected AuthResponse, got {other:?}"),
     };
 
-    let users_for_verify = Arc::clone(&users);
     let user_clone = username.clone();
-    let authenticated = tokio::task::spawn_blocking(move || {
-        verify_auth_proof(&nonce, &user_clone, &password, &challenge_proof)
-            && users_for_verify.verify_user(&user_clone, &password)
+    let server_proof_opt = tokio::task::spawn_blocking(move || {
+        let proof_res =
+            verify_scram_client_proof(&record, &user_clone, &nonce, &host_cert_fp, &client_proof);
+        if user_exists && user_clone == hello_user {
+            proof_res
+        } else {
+            None
+        }
     })
     .await?;
 
-    if !authenticated {
+    let Some(server_proof) = server_proof_opt else {
         rate_limiter.record_failure(peer.ip());
         warn!(%peer, %username, %client_name, "authentication failed");
         write_control_msg(
@@ -264,7 +289,7 @@ async fn handle_connection(
         let _ = tokio::time::timeout(Duration::from_millis(250), send.stopped()).await;
         conn.close(1u32.into(), b"unauthorized");
         return Ok(());
-    }
+    };
     rate_limiter.record_success(peer.ip());
     backend.begin_session();
     stats.active_sessions.fetch_add(1, Ordering::Relaxed);
@@ -307,6 +332,7 @@ async fn handle_connection(
             width,
             height,
             fps: cfg.target_fps,
+            server_proof,
         },
     )
     .await?;

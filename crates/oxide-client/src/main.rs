@@ -12,11 +12,11 @@ mod windows_decoder;
 
 use clap::{Parser, ValueEnum};
 use decoder::DecoderPreference;
-use known_hosts::{build_trust_policy, KnownHosts};
+use known_hosts::{build_strict_pin_policy, KnownHosts};
 use oxide_protocol::{
-    bind_client_endpoint, bind_client_endpoint_with_policy, compute_auth_proof,
-    decode_audio_datagram, decode_discovery_msg, encode_discovery_msg, encode_input_datagram,
-    parse_fingerprint_hex, read_control_msg, write_control_msg, ControlMessage, DatagramKind,
+    bind_client_endpoint_observed, compute_scram_client_proof, decode_audio_datagram,
+    decode_discovery_msg, encode_discovery_msg, encode_input_datagram, parse_fingerprint_hex,
+    read_control_msg, verify_server_proof, write_control_msg, ControlMessage, DatagramKind,
     DiscoveryMessage, FrameReassembler, GamepadKind, InputDatagram, VideoCodec,
     DEFAULT_DISCOVERY_PORT, DEFAULT_PORT, PROTOCOL_VERSION,
 };
@@ -37,8 +37,9 @@ pub(crate) enum CodecPreference {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum TrustMode {
-    Pinned([u8; 32], bool),
-    KnownHosts { trust_new: bool },
+    AutoTofu,
+    StrictPin,
+    Pinned([u8; 32]),
     InsecureTofu,
 }
 
@@ -69,15 +70,19 @@ struct Args {
     #[arg(long, default_value = "")]
     password: String,
 
-    /// Expected SHA-256 TLS certificate fingerprint from host output (recommended).
+    /// Expected SHA-256 TLS certificate fingerprint (optional; automatic channel-bound auth is used by default).
     #[arg(long)]
     fingerprint: Option<String>,
 
-    /// Trust and save host TLS fingerprint to known_hosts.toml on first connect (or update if changed).
+    /// Enforce strict pinning against known_hosts.toml even before password auth.
+    #[arg(long)]
+    strict_pin: bool,
+
+    /// Legacy compatibility flag (automatic TOFU pinning is now enabled by default).
     #[arg(long)]
     trust: bool,
 
-    /// Allow connecting without verifying the host TLS fingerprint (dev testing only).
+    /// Skip certificate pinning check before auth (SCRAM mutual password auth still protects the session).
     #[arg(long)]
     insecure_tofu: bool,
 
@@ -170,10 +175,12 @@ fn main() -> anyhow::Result<()> {
         return rt.block_on(run_discovery(args.discover_target));
     }
 
-    let trust_mode = match (&args.fingerprint, args.insecure_tofu, args.trust) {
-        (Some(hex), _, trust_new) => TrustMode::Pinned(parse_fingerprint_hex(hex)?, trust_new),
+    let _ = args.trust;
+    let trust_mode = match (&args.fingerprint, args.insecure_tofu, args.strict_pin) {
+        (Some(hex), _, _) => TrustMode::Pinned(parse_fingerprint_hex(hex)?),
         (None, true, _) => TrustMode::InsecureTofu,
-        (None, false, trust_new) => TrustMode::KnownHosts { trust_new },
+        (None, false, true) => TrustMode::StrictPin,
+        (None, false, false) => TrustMode::AutoTofu,
     };
 
     let (username, password) = resolve_credentials(args.user.clone(), args.password.clone())?;
@@ -253,7 +260,7 @@ pub(crate) async fn connect_quic(
     host: &str,
     port: u16,
     trust_mode: TrustMode,
-) -> anyhow::Result<(quinn::Endpoint, quinn::Connection)> {
+) -> anyhow::Result<(quinn::Endpoint, quinn::Connection, [u8; 32])> {
     let target_addr: SocketAddr = tokio::net::lookup_host((host, port))
         .await?
         .next()
@@ -265,34 +272,115 @@ pub(crate) async fn connect_quic(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
     };
 
-    let endpoint = match trust_mode {
-        TrustMode::InsecureTofu => bind_client_endpoint(local_bind, None)?,
-        TrustMode::Pinned(fp, trust_new) => {
-            if trust_new {
-                let policy = build_trust_policy(
-                    format!("{host}:{port}"),
-                    Some(fp),
-                    true,
-                    KnownHosts::default_path(),
-                );
-                bind_client_endpoint_with_policy(local_bind, policy)?
-            } else {
-                bind_client_endpoint(local_bind, Some(fp))?
-            }
+    let (endpoint, observed_fp) = match trust_mode {
+        TrustMode::AutoTofu | TrustMode::InsecureTofu => {
+            bind_client_endpoint_observed(local_bind, None, None)?
         }
-        TrustMode::KnownHosts { trust_new } => {
-            let policy = build_trust_policy(
+        TrustMode::Pinned(fp) => {
+            bind_client_endpoint_observed(local_bind, Some(fp), None)?
+        }
+        TrustMode::StrictPin => {
+            let policy = build_strict_pin_policy(
                 format!("{host}:{port}"),
                 None,
-                trust_new,
                 KnownHosts::default_path(),
             );
-            bind_client_endpoint_with_policy(local_bind, policy)?
+            bind_client_endpoint_observed(local_bind, None, Some(policy))?
         }
     };
     info!(%target_addr, "connecting over single-port QUIC");
     let conn = endpoint.connect(target_addr, "localhost")?.await?;
-    Ok((endpoint, conn))
+    let peer_fp = observed_fp
+        .lock()
+        .unwrap()
+        .ok_or_else(|| anyhow::anyhow!("missing TLS peer certificate fingerprint"))?;
+    Ok((endpoint, conn, peer_fp))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn authenticate_session(
+    send: &mut quinn::SendStream,
+    recv: &mut quinn::RecvStream,
+    host: &str,
+    port: u16,
+    trust_mode: TrustMode,
+    peer_fp: &[u8; 32],
+    client_name: &str,
+    username: &str,
+    password: &str,
+    supported_codecs: Vec<VideoCodec>,
+) -> anyhow::Result<(u64, VideoCodec, u32, u32, u32)> {
+    write_control_msg(
+        send,
+        &ControlMessage::ClientHello {
+            protocol_version: PROTOCOL_VERSION,
+            client_name: client_name.into(),
+            username: username.into(),
+            supported_codecs,
+            preferred_width: 1920,
+            preferred_height: 1080,
+            preferred_fps: 60,
+        },
+    )
+    .await?;
+
+    let (nonce, salt_b64, m_cost, t_cost, p_cost) = match read_control_msg(recv).await? {
+        ControlMessage::AuthChallenge {
+            nonce,
+            salt_b64,
+            m_cost,
+            t_cost,
+            p_cost,
+        } => (nonce, salt_b64, m_cost, t_cost, p_cost),
+        ControlMessage::SessionReject { reason } => {
+            anyhow::bail!("host rejected session: {reason}");
+        }
+        other => anyhow::bail!("expected AuthChallenge, got {other:?}"),
+    };
+
+    let (client_proof, expected_srv_proof) = compute_scram_client_proof(
+        password,
+        username,
+        &salt_b64,
+        m_cost,
+        t_cost,
+        p_cost,
+        &nonce,
+        peer_fp,
+    )?;
+
+    write_control_msg(
+        send,
+        &ControlMessage::AuthResponse {
+            username: username.into(),
+            client_proof,
+        },
+    )
+    .await?;
+
+    match read_control_msg(recv).await? {
+        ControlMessage::SessionAccept {
+            session_id,
+            codec,
+            width,
+            height,
+            fps,
+            server_proof,
+        } => {
+            anyhow::ensure!(
+                verify_server_proof(&expected_srv_proof, &server_proof),
+                "server failed mutual password authentication (possible MITM or key mismatch)"
+            );
+            if !matches!(trust_mode, TrustMode::InsecureTofu) {
+                KnownHosts::pin_verified(&format!("{host}:{port}"), peer_fp);
+            }
+            Ok((session_id, codec, width, height, fps))
+        }
+        ControlMessage::SessionReject { reason } => {
+            anyhow::bail!("host rejected session: {reason}");
+        }
+        other => anyhow::bail!("unexpected response: {other:?}"),
+    }
 }
 
 async fn run_cli_probe(
@@ -301,55 +389,23 @@ async fn run_cli_probe(
     password: String,
     trust_mode: TrustMode,
 ) -> anyhow::Result<()> {
-    let (endpoint, conn) = connect_quic(&args.host, args.port, trust_mode).await?;
+    let (endpoint, conn, peer_fp) = connect_quic(&args.host, args.port, trust_mode).await?;
     let (mut send, mut recv) = conn.open_bi().await?;
 
-    write_control_msg(
+    let (session_id, codec, width, height, fps) = authenticate_session(
         &mut send,
-        &ControlMessage::ClientHello {
-            protocol_version: PROTOCOL_VERSION,
-            client_name: "oxide-client-cli".into(),
-            supported_codecs: vec![VideoCodec::H264, VideoCodec::Hevc],
-            preferred_width: 1920,
-            preferred_height: 1080,
-            preferred_fps: 60,
-        },
+        &mut recv,
+        &args.host,
+        args.port,
+        trust_mode,
+        &peer_fp,
+        "oxide-client-cli",
+        &username,
+        &password,
+        vec![VideoCodec::H264, VideoCodec::Hevc],
     )
     .await?;
-
-    let nonce = match read_control_msg(&mut recv).await? {
-        ControlMessage::AuthChallenge { nonce } => nonce,
-        other => anyhow::bail!("expected AuthChallenge, got {other:?}"),
-    };
-
-    let challenge_proof = compute_auth_proof(&nonce, &username, &password);
-    write_control_msg(
-        &mut send,
-        &ControlMessage::AuthResponse {
-            username,
-            password,
-            challenge_proof,
-        },
-    )
-    .await?;
-
-    match read_control_msg(&mut recv).await? {
-        ControlMessage::SessionAccept {
-            session_id,
-            codec,
-            width,
-            height,
-            fps,
-        } => {
-            println!(
-                "Authenticated! session_id={session_id} codec={codec:?} {width}x{height}@{fps}Hz"
-            );
-        }
-        ControlMessage::SessionReject { reason } => {
-            anyhow::bail!("host rejected session: {reason}");
-        }
-        other => anyhow::bail!("unexpected response: {other:?}"),
-    }
+    println!("Authenticated! session_id={session_id} codec={codec:?} {width}x{height}@{fps}Hz");
 
     let started = Instant::now();
     write_control_msg(&mut send, &ControlMessage::Ping(1)).await?;
