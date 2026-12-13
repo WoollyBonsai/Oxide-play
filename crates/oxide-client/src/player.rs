@@ -527,9 +527,7 @@ impl PlayerApp {
             self.current_frame = Some(latest);
         }
 
-        let (Some(window), Some(surface), Some(frame)) =
-            (&self.window, &mut self.surface, &self.current_frame)
-        else {
+        let (Some(window), Some(surface)) = (&self.window, &mut self.surface) else {
             return;
         };
 
@@ -543,6 +541,13 @@ impl PlayerApp {
             return;
         }
         let Ok(mut buffer) = surface.buffer_mut() else {
+            return;
+        };
+
+        // On Wayland, winit windows stay unmapped until at least one buffer is committed.
+        let Some(frame) = &self.current_frame else {
+            buffer.fill(0x0012_1214);
+            let _ = buffer.present();
             return;
         };
 
@@ -581,6 +586,7 @@ impl ApplicationHandler<PlayerEvent> for PlayerApp {
         let window = Rc::new(event_loop.create_window(attrs).expect("create window"));
         let context = Context::new(window.clone()).expect("softbuffer context");
         let surface = Surface::new(&context, window.clone()).expect("softbuffer surface");
+        window.request_redraw();
         self.window = Some(window);
         self.surface = Some(surface);
         self.update_title();
