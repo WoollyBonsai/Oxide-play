@@ -19,3 +19,9 @@ bin/*_log.txt
 .idea/
 .DS_Store
 Thumbs.db
+
+# Android / Gradle
+android/.gradle/
+android/local.properties
+android/**/build/
+android/app/release/

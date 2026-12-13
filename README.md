@@ -2,7 +2,7 @@
 
 **Oxide-play** is a Cloud gaming / Remote gaming host and client built in **Rust**, designed to bring ultra-low-latency remote play, flexible networking, custom authentication, and virtual gamepad emulation to **Windows 11 Home & Pro** (and cross-platform clients) over a **single-port QUIC gaming protocol**.
 
-> **Status:** Active MVP — Single-port QUIC remote gaming host & client with GUI Launcher/Control Panel (`--ui` or double-click), GPU `wgpu` rendering, hardware decode (`gpu-video` / Windows Media Foundation DXVA) + `OpenH264` fallback, persistent TLS identity + SSH-style `known_hosts` TOFU, WASAPI/ADPCM audio, ViGEmBus virtual gamepads, multi-touch, dynamic bitrate, and clipboard sync. Next up: Android & macOS dedicated builds.
+> **Status:** Active MVP — Single-port QUIC remote gaming host, desktop client (Linux / Windows / macOS), and full Android client (`android/`): GPU rendering & hardware decode (`MediaCodec` / `gpu-video` / DXVA), SCRAM-Argon2id zero-fingerprint mutual auth, WASAPI/ADPCM audio, ViGEmBus Xbox 360 & DS4 controllers, Precision Trackpad + Windows multi-touch + Windows Ink stylus gestures, live GPU resolution scaling, and clipboard sync.
 
 ---
 
@@ -29,9 +29,12 @@
 ```text
 Oxide-play/
 ├── crates/
-│   ├── oxide-protocol/   # Wire protocol, QUIC framing, auth schemas, FEC chunking
-│   ├── oxide-host/       # Windows gaming host (DXGI, MF encoder, ViGEmBus, input)
-│   └── oxide-client/     # Cross-platform Rust desktop client (Linux / Windows / macOS)
+│   ├── oxide-protocol/     # Wire protocol, QUIC framing, auth schemas, FEC chunking
+│   ├── oxide-host/         # Windows gaming host (DXGI, MF GPU scaling & encoder, ViGEmBus, Touch/Ink)
+│   ├── oxide-client/       # Cross-platform Rust desktop client (Linux / Windows / macOS)
+│   └── oxide-android-core/ # Rust JNI QUIC/SCRAM/ADPCM/input core for Android
+├── android/                # Jetpack Compose Android client (MediaCodec, Xbox 360 overlay, Trackpad, Ink)
+├── scripts/                # Build helpers (e.g., build_android_jni.sh)
 ├── docs/
 │   └── PROTOCOL.md       # Single-port QUIC gaming protocol specification
 └── .github/workflows/    # CI for Linux & Windows MSVC builds
@@ -86,6 +89,19 @@ cargo build --release -p oxide-host
 .\target\release\oxide-host.exe --add-user woolly --password oxide123
 $env:RUST_LOG="info"
 .\target\release\oxide-host.exe --bind-ip 0.0.0.0 --port 48010
+```
+
+---
+
+## Android Client (`android/`)
+
+- **Connection Manager**: Saved remote/LAN hosts (`+` Add, Edit, Delete, `Scan LAN` auto-fill) with encrypted credential storage and smart aspect-matched resolution recommendations.
+- **Fullscreen Hardware Streaming**: `MediaCodec` H.264/HEVC straight to `SurfaceView` + 48 kHz low-latency `AudioTrack` in sticky immersive fullscreen.
+- **Collapsible Floating Toolbar**: Switch between **Emulated Precision Trackpad** (tap, double-tap drag, 2-finger right-click/scroll/pinch, 3-finger & 4-finger Windows gestures), **Touch + Windows Ink Stylus**, toggle the **Virtual Xbox 360 Controller** overlay (with rumble) or **Live Keyboard + Quick Strip**, adjust **Display Fit / Fill / Stretch**, or live-scale host resolution (`100%` / `75%` / `50%` / Custom) to save battery.
+
+```bash
+./scripts/build_android_jni.sh
+cd android && ./gradlew assembleDebug testDebugUnitTest
 ```
 
 ---

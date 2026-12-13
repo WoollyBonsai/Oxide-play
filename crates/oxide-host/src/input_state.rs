@@ -26,6 +26,8 @@ pub struct MouseButtonEdges {
 pub struct SessionInputFilter {
     last_mouse_seq: Option<u32>,
     last_touch_seq: Option<u32>,
+    last_pen_seq: Option<u32>,
+    last_gesture_seq: Option<u32>,
     last_gamepad_seq: [Option<u32>; 4],
     prev_buttons_mask: u8,
 }
@@ -35,6 +37,8 @@ impl SessionInputFilter {
     pub fn reset_sequences(&mut self) {
         self.last_mouse_seq = None;
         self.last_touch_seq = None;
+        self.last_pen_seq = None;
+        self.last_gesture_seq = None;
         self.last_gamepad_seq = [None; 4];
     }
 
@@ -68,6 +72,10 @@ impl SessionInputFilter {
                 Self::is_newer(&mut self.last_gamepad_seq[idx], *seq)
             }
             InputDatagram::TouchFrame { seq, .. } => Self::is_newer(&mut self.last_touch_seq, *seq),
+            InputDatagram::PenFrame { seq, .. } => Self::is_newer(&mut self.last_pen_seq, *seq),
+            InputDatagram::HostGesture { seq, .. } => {
+                Self::is_newer(&mut self.last_gesture_seq, *seq)
+            }
         }
     }
 

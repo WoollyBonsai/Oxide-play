@@ -198,13 +198,15 @@ async fn handle_connection(
 
     let (mut send, mut recv) = conn.accept_bi().await?;
     let hello = read_control_msg(&mut recv).await?;
-    let (client_name, hello_user, codecs) = match hello {
+    let (client_name, hello_user, codecs, pref_w, pref_h, pref_fps) = match hello {
         ControlMessage::ClientHello {
             protocol_version,
             client_name,
             username,
             supported_codecs,
-            ..
+            preferred_width,
+            preferred_height,
+            preferred_fps,
         } => {
             if protocol_version != PROTOCOL_VERSION {
                 write_control_msg(
@@ -218,7 +220,14 @@ async fn handle_connection(
                 .await?;
                 return Ok(());
             }
-            (client_name, username, supported_codecs)
+            (
+                client_name,
+                username,
+                supported_codecs,
+                preferred_width,
+                preferred_height,
+                preferred_fps,
+            )
         }
         other => anyhow::bail!("expected ClientHello, got {other:?}"),
     };
@@ -297,9 +306,17 @@ async fn handle_connection(
 
     let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
 
+    let session_fps = if pref_fps > 0 {
+        pref_fps.clamp(15, 240).min(cfg.target_fps.max(60))
+    } else {
+        cfg.target_fps
+    };
+
     let (codec, mut capturer) = match create_video_capturer(
         cfg.display_idx,
-        cfg.target_fps,
+        pref_w,
+        pref_h,
+        session_fps,
         cfg.max_bitrate_kbps,
         cfg.test_pattern,
         &codecs,
@@ -331,23 +348,30 @@ async fn handle_connection(
             codec,
             width,
             height,
-            fps: cfg.target_fps,
+            fps: session_fps,
             server_proof,
         },
     )
     .await?;
-    info!(%peer, %username, %client_name, session_id, ?codec, width, height, "session authenticated");
+    info!(%peer, %username, %client_name, session_id, ?codec, width, height, fps = session_fps, "session authenticated");
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let idr_flag = Arc::new(AtomicBool::new(false));
     let pending_bitrate = Arc::new(AtomicU32::new(0));
+    let pending_stream_cfg: Arc<Mutex<Option<(u32, u32, u32, u32)>>> = Arc::new(Mutex::new(None));
     let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<EncodedFrame>(2);
 
     let stop_cap = Arc::clone(&stop_flag);
     let idr_cap = Arc::clone(&idr_flag);
     let bitrate_cap = Arc::clone(&pending_bitrate);
+    let stream_cfg_cap = Arc::clone(&pending_stream_cfg);
     let capture_thread = std::thread::spawn(move || {
         while !stop_cap.load(Ordering::Relaxed) {
+            if let Some((w, h, fps, kbps)) = stream_cfg_cap.lock().unwrap().take() {
+                if let Err(err) = capturer.reconfigure(w, h, fps, kbps) {
+                    warn!(error = %err, "failed reconfiguring host stream resolution/config");
+                }
+            }
             if idr_cap.swap(false, Ordering::Relaxed) {
                 capturer.request_idr();
             }
@@ -572,6 +596,14 @@ async fn handle_connection(
             ControlMessage::SetBitrateKbps(kbps) => {
                 let clamped = kbps.clamp(1_000, 150_000);
                 pending_bitrate.store(clamped, Ordering::Relaxed);
+            }
+            ControlMessage::SetStreamConfig {
+                width,
+                height,
+                fps,
+                bitrate_kbps,
+            } => {
+                *pending_stream_cfg.lock().unwrap() = Some((width, height, fps, bitrate_kbps));
             }
             other => {
                 info!(session_id, ?other, "received control message");

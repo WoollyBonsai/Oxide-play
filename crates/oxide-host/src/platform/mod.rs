@@ -33,7 +33,32 @@ pub trait VideoCapturer: Send {
     fn height(&self) -> u32;
     fn request_idr(&mut self);
     fn set_bitrate_kbps(&mut self, _bitrate_kbps: u32) {}
+    fn reconfigure(
+        &mut self,
+        _width: u32,
+        _height: u32,
+        _fps: u32,
+        _bitrate_kbps: u32,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
     fn next_frame(&mut self, timeout_ms: u32) -> anyhow::Result<Option<EncodedFrame>>;
+}
+
+/// Compute aspect-preserving, NV12/H264-even encode dimensions fitting inside `(req_w, req_h)`.
+/// Passing `0` for either requested axis returns the native capture resolution (even-aligned).
+pub fn compute_scaled_dimensions(capture_w: u32, capture_h: u32, req_w: u32, req_h: u32) -> (u32, u32) {
+    let cap_w = (capture_w & !1).max(2);
+    let cap_h = (capture_h & !1).max(2);
+    if req_w == 0 || req_h == 0 {
+        return (cap_w, cap_h);
+    }
+    let scale = (req_w as f64 / cap_w as f64)
+        .min(req_h as f64 / cap_h as f64)
+        .min(1.0);
+    let w = (((cap_w as f64 * scale).round() as u32) & !1).clamp(320.min(cap_w), cap_w);
+    let h = (((cap_h as f64 * scale).round() as u32) & !1).clamp(240.min(cap_h), cap_h);
+    (w, h)
 }
 
 /// Platform-specific host input & virtual gamepad capabilities.
@@ -122,15 +147,18 @@ impl AudioCapturer for TestToneCapturer {
 /// Create the active video capturer (`TestPatternCapturer` on non-Windows or `--test-pattern`).
 pub fn create_video_capturer(
     display_idx: u32,
+    preferred_width: u32,
+    preferred_height: u32,
     target_fps: u32,
     bitrate_kbps: u32,
     test_pattern: bool,
     preferred_codecs: &[VideoCodec],
 ) -> anyhow::Result<(VideoCodec, Box<dyn VideoCapturer>)> {
     if test_pattern {
+        let (w, h) = compute_scaled_dimensions(1920, 1080, preferred_width, preferred_height);
         return Ok((
             VideoCodec::H264,
-            Box::new(TestPatternCapturer::new(1920, 1080, target_fps)),
+            Box::new(TestPatternCapturer::new(w, h, target_fps)),
         ));
     }
 
@@ -146,7 +174,14 @@ pub fn create_video_capturer(
         }
         let mut last_err = None;
         for codec in try_order {
-            match windows_video::DxgiMfCapturer::new(display_idx, target_fps, bitrate_kbps, codec) {
+            match windows_video::DxgiMfCapturer::new(
+                display_idx,
+                preferred_width,
+                preferred_height,
+                target_fps,
+                bitrate_kbps,
+                codec,
+            ) {
                 Ok(cap) => return Ok((codec, Box::new(cap))),
                 Err(err) => {
                     tracing::warn!(?codec, error = %err, "video encoder init failed; trying fallback codec");
@@ -160,9 +195,10 @@ pub fn create_video_capturer(
     #[cfg(not(windows))]
     {
         let _ = (display_idx, bitrate_kbps, preferred_codecs);
+        let (w, h) = compute_scaled_dimensions(1920, 1080, preferred_width, preferred_height);
         Ok((
             VideoCodec::H264,
-            Box::new(TestPatternCapturer::new(1920, 1080, target_fps)),
+            Box::new(TestPatternCapturer::new(w, h, target_fps)),
         ))
     }
 }
@@ -207,6 +243,23 @@ impl VideoCapturer for TestPatternCapturer {
         self.force_idr = true;
     }
 
+    fn reconfigure(
+        &mut self,
+        width: u32,
+        height: u32,
+        fps: u32,
+        _bitrate_kbps: u32,
+    ) -> anyhow::Result<()> {
+        let (w, h) = compute_scaled_dimensions(1920, 1080, width, height);
+        self.width = w;
+        self.height = h;
+        if fps > 0 {
+            self.frame_interval = Duration::from_micros(1_000_000 / fps.clamp(15, 240) as u64);
+        }
+        self.force_idr = true;
+        Ok(())
+    }
+
     fn next_frame(&mut self, timeout_ms: u32) -> anyhow::Result<Option<EncodedFrame>> {
         let now = Instant::now();
         if now < self.next_deadline {
@@ -235,5 +288,21 @@ impl VideoCapturer for TestPatternCapturer {
             timestamp_us,
             data,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_scaled_dimensions;
+
+    #[test]
+    fn scaled_dimensions_preserve_aspect_and_even_alignment() {
+        assert_eq!(compute_scaled_dimensions(1920, 1080, 0, 0), (1920, 1080));
+        assert_eq!(compute_scaled_dimensions(1920, 1080, 1280, 720), (1280, 720));
+        assert_eq!(compute_scaled_dimensions(1920, 1080, 960, 540), (960, 540));
+        // Never upscales past native monitor resolution
+        assert_eq!(compute_scaled_dimensions(1920, 1080, 3840, 2160), (1920, 1080));
+        // Wide phone aspect fits clean 16:9 inside 1600x720 -> 1280x720
+        assert_eq!(compute_scaled_dimensions(1920, 1080, 1600, 720), (1280, 720));
     }
 }

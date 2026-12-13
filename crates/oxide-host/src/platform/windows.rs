@@ -6,11 +6,19 @@ use crate::input_state::{
     SessionInputFilter, MOUSE_BTN_LEFT, MOUSE_BTN_MIDDLE, MOUSE_BTN_RIGHT, MOUSE_BTN_X1,
     MOUSE_BTN_X2,
 };
-use oxide_protocol::{GamepadKind, InputDatagram, TouchContact};
+use oxide_protocol::{
+    GamepadKind, HostGestureKind, InputDatagram, TouchContact, PEN_FLAG_BARREL as WIRE_PEN_BARREL,
+    PEN_FLAG_ERASER as WIRE_PEN_ERASER, PEN_FLAG_IN_CONTACT as WIRE_PEN_CONTACT,
+    PEN_FLAG_IN_RANGE as WIRE_PEN_RANGE, PEN_FLAG_UP as WIRE_PEN_UP,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use tracing::warn;
 use windows::Win32::Foundation::{POINT, RECT};
+use windows::Win32::UI::Controls::{
+    CreateSyntheticPointerDevice, HSYNTHETICPOINTERDEVICE, POINTER_FEEDBACK_DEFAULT,
+    POINTER_TYPE_INFO, POINTER_TYPE_INFO_0,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
@@ -19,20 +27,29 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, MOUSE_EVENT_FLAGS,
 };
 use windows::Win32::UI::Input::Pointer::{
-    InitializeTouchInjection, InjectTouchInput, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT,
-    POINTER_FLAG_INRANGE, POINTER_FLAG_NONE, POINTER_FLAG_UP, POINTER_FLAG_UPDATE, POINTER_INFO,
-    POINTER_TOUCH_INFO, TOUCH_FEEDBACK_DEFAULT,
+    InjectSyntheticPointerInput, InitializeTouchInjection, InjectTouchInput, POINTER_FLAG_DOWN,
+    POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE, POINTER_FLAG_NONE, POINTER_FLAG_UP,
+    POINTER_FLAG_UPDATE, POINTER_INFO, POINTER_PEN_INFO, POINTER_TOUCH_INFO,
+    TOUCH_FEEDBACK_DEFAULT,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE,
+    PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, PT_TOUCH, SM_CXSCREEN, SM_CYSCREEN,
+};
 
 const WHEEL_DELTA: i32 = 120;
 const XBUTTON1_DATA: u32 = 0x0001;
 const XBUTTON2_DATA: u32 = 0x0002;
 
+struct PenDeviceHandle(HSYNTHETICPOINTERDEVICE);
+unsafe impl Send for PenDeviceHandle {}
+
 pub struct WindowsBackend {
     input_filter: Mutex<SessionInputFilter>,
     gamepads: SharedGamepadManager,
     touch_initialized: AtomicBool,
+    pen_device: Mutex<Option<PenDeviceHandle>>,
+    pen_was_in_contact: AtomicBool,
 }
 
 impl Default for WindowsBackend {
@@ -41,6 +58,8 @@ impl Default for WindowsBackend {
             input_filter: Mutex::new(SessionInputFilter::default()),
             gamepads: Mutex::new(VigemGamepadManager::default()),
             touch_initialized: AtomicBool::new(false),
+            pen_device: Mutex::new(None),
+            pen_was_in_contact: AtomicBool::new(false),
         }
     }
 }
@@ -158,7 +177,7 @@ impl WindowsBackend {
                 };
                 let mut info = POINTER_TOUCH_INFO::default();
                 info.pointerInfo = POINTER_INFO {
-                    pointerType: windows::Win32::UI::WindowsAndMessaging::PT_TOUCH,
+                    pointerType: PT_TOUCH,
                     pointerId: c.id,
                     pointerFlags: pointer_flags,
                     ptPixelLocation: POINT { x: px, y: py },
@@ -177,6 +196,126 @@ impl WindowsBackend {
 
         unsafe {
             let _ = InjectTouchInput(&touch_infos);
+        }
+    }
+
+    fn inject_pen(
+        &self,
+        x_norm: u16,
+        y_norm: u16,
+        pressure: u16,
+        tilt_x: i8,
+        tilt_y: i8,
+        flags: u8,
+    ) {
+        let mut pen_guard = self.pen_device.lock().unwrap();
+        if pen_guard.is_none() {
+            match unsafe { CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT) } {
+                Ok(dev) => *pen_guard = Some(PenDeviceHandle(dev)),
+                Err(err) => {
+                    warn!(error = %err, "CreateSyntheticPointerDevice(PT_PEN) unavailable; falling back to mouse");
+                    drop(pen_guard);
+                    let mask = if flags & WIRE_PEN_CONTACT != 0 { 0x01 } else { 0 };
+                    self.inject_mouse_events(x_norm as i32, y_norm as i32, 0, 0, mask, true);
+                    return;
+                }
+            }
+        }
+        let dev = pen_guard.as_ref().unwrap().0;
+
+        let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(1);
+        let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(1);
+        let px = ((x_norm as i64 * screen_w as i64) / 65535) as i32;
+        let py = ((y_norm as i64 * screen_h as i64) / 65535) as i32;
+
+        let in_contact = (flags & WIRE_PEN_CONTACT) != 0;
+        let in_range = (flags & WIRE_PEN_RANGE) != 0 || in_contact;
+        let is_up = (flags & WIRE_PEN_UP) != 0;
+        let was_in_contact = self.pen_was_in_contact.swap(in_contact && !is_up, Ordering::Relaxed);
+
+        let pointer_flags = if is_up {
+            POINTER_FLAG_UP
+        } else if in_contact && !was_in_contact {
+            POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
+        } else if in_contact {
+            POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
+        } else if in_range {
+            POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE
+        } else {
+            POINTER_FLAG_UP
+        };
+
+        let mut pen_flags = 0u32;
+        if (flags & WIRE_PEN_BARREL) != 0 {
+            pen_flags |= PEN_FLAG_BARREL;
+        }
+        if (flags & WIRE_PEN_ERASER) != 0 {
+            pen_flags |= PEN_FLAG_ERASER | PEN_FLAG_INVERTED;
+        }
+
+        let win_pressure = ((pressure as u32 * 1024) / 65535).clamp(0, 1024);
+        let pen_info = POINTER_PEN_INFO {
+            pointerInfo: POINTER_INFO {
+                pointerType: PT_PEN,
+                pointerId: 0,
+                pointerFlags: pointer_flags,
+                ptPixelLocation: POINT { x: px, y: py },
+                ..Default::default()
+            },
+            penFlags: pen_flags,
+            penMask: PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y,
+            pressure: win_pressure,
+            rotation: 0,
+            tiltX: tilt_x as i32,
+            tiltY: tilt_y as i32,
+        };
+
+        let pti = POINTER_TYPE_INFO {
+            r#type: PT_PEN,
+            Anonymous: POINTER_TYPE_INFO_0 { penInfo: pen_info },
+        };
+        unsafe {
+            let _ = InjectSyntheticPointerInput(dev, &[pti]);
+        }
+    }
+
+    fn inject_host_gesture(&self, gesture: HostGestureKind) {
+        // Atomic scancode chords matching standard Windows Precision Trackpad gestures.
+        const LWIN: (u16, bool) = (0x5B, true);
+        const LCTRL: (u16, bool) = (0x1D, false);
+        const LALT: (u16, bool) = (0x38, false);
+        const LSHIFT: (u16, bool) = (0x2A, false);
+        const TAB: (u16, bool) = (0x0F, false);
+        const KEY_D: (u16, bool) = (0x20, false);
+        const KEY_M: (u16, bool) = (0x32, false);
+        const KEY_A: (u16, bool) = (0x1E, false);
+        const KEY_S: (u16, bool) = (0x1F, false);
+        const LEFT: (u16, bool) = (0x4B, true);
+        const RIGHT: (u16, bool) = (0x4D, true);
+        const UP: (u16, bool) = (0x48, true);
+
+        let chord: &[(u16, bool)] = match gesture {
+            HostGestureKind::TaskView => &[LWIN, TAB],
+            HostGestureKind::ShowDesktop => &[LWIN, KEY_D],
+            HostGestureKind::SwitchAppNext => &[LALT, TAB],
+            HostGestureKind::SwitchAppPrev => &[LALT, LSHIFT, TAB],
+            HostGestureKind::DesktopLeft => &[LCTRL, LWIN, LEFT],
+            HostGestureKind::DesktopRight => &[LCTRL, LWIN, RIGHT],
+            HostGestureKind::MaximizeWindow => &[LWIN, UP],
+            HostGestureKind::MinimizeWindow => &[LWIN, KEY_M],
+            HostGestureKind::ActionCenter => &[LWIN, KEY_A],
+            HostGestureKind::Search => &[LWIN, KEY_S],
+        };
+
+        let mut inputs = Vec::with_capacity(chord.len() * 2);
+        for &(sc, ext) in chord {
+            inputs.push(make_key_input(sc, ext, true));
+        }
+        for &(sc, ext) in chord.iter().rev() {
+            inputs.push(make_key_input(sc, ext, false));
+        }
+        unsafe {
+            SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
         }
     }
 }
@@ -280,6 +419,20 @@ impl PlatformBackend for WindowsBackend {
             InputDatagram::TouchFrame { contacts, .. } => {
                 self.inject_touch(contacts);
             }
+            InputDatagram::PenFrame {
+                x_norm,
+                y_norm,
+                pressure,
+                tilt_x,
+                tilt_y,
+                flags,
+                ..
+            } => {
+                self.inject_pen(*x_norm, *y_norm, *pressure, *tilt_x, *tilt_y, *flags);
+            }
+            InputDatagram::HostGesture { gesture, .. } => {
+                self.inject_host_gesture(*gesture);
+            }
         }
         Ok(())
     }
@@ -300,6 +453,28 @@ impl PlatformBackend for WindowsBackend {
             .into_iter()
             .map(|RumbleEvent { slot, large_motor, small_motor }| (slot, large_motor, small_motor))
             .collect()
+    }
+}
+
+fn make_key_input(scancode: u16, extended: bool, pressed: bool) -> INPUT {
+    let mut flags = KEYEVENTF_SCANCODE;
+    if extended {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if !pressed {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: Default::default(),
+                wScan: scancode,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
     }
 }
 

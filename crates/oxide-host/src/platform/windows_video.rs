@@ -1,6 +1,6 @@
 //! Windows 11/10 DXGI Desktop Duplication + Media Foundation H.264/HEVC hardware/software encoder.
 
-use super::{EncodedFrame, VideoCapturer};
+use super::{compute_scaled_dimensions, EncodedFrame, VideoCapturer};
 use anyhow::{anyhow, Context};
 use oxide_protocol::VideoCodec;
 use std::time::Instant;
@@ -73,8 +73,10 @@ struct GpuColorConverter {
 impl GpuColorConverter {
     unsafe fn new(
         device: &ID3D11Device,
-        width: u32,
-        height: u32,
+        in_width: u32,
+        in_height: u32,
+        out_width: u32,
+        out_height: u32,
         fps: u32,
     ) -> anyhow::Result<Self> {
         let video_device: ID3D11VideoDevice = device.cast()?;
@@ -87,14 +89,14 @@ impl GpuColorConverter {
                 Numerator: fps.max(1),
                 Denominator: 1,
             },
-            InputWidth: width,
-            InputHeight: height,
+            InputWidth: in_width,
+            InputHeight: in_height,
             OutputFrameRate: DXGI_RATIONAL {
                 Numerator: fps.max(1),
                 Denominator: 1,
             },
-            OutputWidth: width,
-            OutputHeight: height,
+            OutputWidth: out_width,
+            OutputHeight: out_height,
             Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
         };
         let enumerator: ID3D11VideoProcessorEnumerator =
@@ -102,8 +104,8 @@ impl GpuColorConverter {
         let video_processor = video_device.CreateVideoProcessor(&enumerator, 0)?;
 
         let bgra_desc = D3D11_TEXTURE2D_DESC {
-            Width: width,
-            Height: height,
+            Width: in_width,
+            Height: in_height,
             MipLevels: 1,
             ArraySize: 1,
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -121,8 +123,8 @@ impl GpuColorConverter {
         let bgra_tex = bgra_tex.ok_or_else(|| anyhow!("CreateTexture2D BGRA failed"))?;
 
         let mut nv12_desc = D3D11_TEXTURE2D_DESC {
-            Width: width,
-            Height: height,
+            Width: out_width,
+            Height: out_height,
             MipLevels: 1,
             ArraySize: 1,
             Format: DXGI_FORMAT_NV12,
@@ -220,6 +222,10 @@ impl GpuColorConverter {
 pub struct DxgiMfCapturer {
     display_idx: u32,
     codec: VideoCodec,
+    capture_w: u32,
+    capture_h: u32,
+    req_w: u32,
+    req_h: u32,
     width: u32,
     height: u32,
     target_fps: u32,
@@ -245,6 +251,8 @@ unsafe impl Send for DxgiMfCapturer {}
 impl DxgiMfCapturer {
     pub fn new(
         display_idx: u32,
+        preferred_width: u32,
+        preferred_height: u32,
         target_fps: u32,
         bitrate_kbps: u32,
         codec: VideoCodec,
@@ -275,12 +283,27 @@ impl DxgiMfCapturer {
                 let _ = mt.SetMultithreadProtected(BOOL(1));
             }
 
-            let (duplication, width, height) = create_duplication(&device, display_idx)?;
-            let staging = create_staging_texture(&device, width, height)?;
+            let (duplication, capture_w, capture_h) = create_duplication(&device, display_idx)?;
+            let staging = create_staging_texture(&device, capture_w, capture_h)?;
+            let (width, height) =
+                compute_scaled_dimensions(capture_w, capture_h, preferred_width, preferred_height);
 
-            let gpu_converter = match GpuColorConverter::new(&device, width, height, target_fps) {
+            let gpu_converter = match GpuColorConverter::new(
+                &device,
+                capture_w,
+                capture_h,
+                width,
+                height,
+                target_fps,
+            ) {
                 Ok(conv) => {
-                    info!(width, height, "D3D11 VideoProcessor GPU BGRA->NV12 ready");
+                    info!(
+                        capture_w,
+                        capture_h,
+                        encode_w = width,
+                        encode_h = height,
+                        "D3D11 VideoProcessor GPU BGRA->NV12 ready"
+                    );
                     Some(conv)
                 }
                 Err(err) => {
@@ -303,6 +326,8 @@ impl DxgiMfCapturer {
             info!(
                 display_idx,
                 ?codec,
+                capture_w,
+                capture_h,
                 width,
                 height,
                 target_fps,
@@ -314,6 +339,10 @@ impl DxgiMfCapturer {
             Ok(Self {
                 display_idx,
                 codec,
+                capture_w,
+                capture_h,
+                req_w: preferred_width,
+                req_h: preferred_height,
                 width,
                 height,
                 target_fps: target_fps.max(1),
@@ -337,20 +366,27 @@ impl DxgiMfCapturer {
 
     fn recreate_duplication(&mut self) -> anyhow::Result<()> {
         self.duplication = None;
-        let (dupl, w, h) = unsafe { create_duplication(&self.device, self.display_idx)? };
-        if w != self.width || h != self.height {
-            self.width = w;
-            self.height = h;
-            self.staging = unsafe { create_staging_texture(&self.device, w, h)? };
-            self.nv12_buf.resize((w as usize * h as usize * 3) / 2, 0);
-            self.gpu_converter =
-                unsafe { GpuColorConverter::new(&self.device, w, h, self.target_fps).ok() };
+        let (dupl, cap_w, cap_h) = unsafe { create_duplication(&self.device, self.display_idx)? };
+        let (enc_w, enc_h) = compute_scaled_dimensions(cap_w, cap_h, self.req_w, self.req_h);
+        if cap_w != self.capture_w || cap_h != self.capture_h {
+            self.capture_w = cap_w;
+            self.capture_h = cap_h;
+            self.staging = unsafe { create_staging_texture(&self.device, cap_w, cap_h)? };
+        }
+        if enc_w != self.width || enc_h != self.height {
+            self.width = enc_w;
+            self.height = enc_h;
+            self.nv12_buf.resize((enc_w as usize * enc_h as usize * 3) / 2, 0);
+            self.gpu_converter = unsafe {
+                GpuColorConverter::new(&self.device, cap_w, cap_h, enc_w, enc_h, self.target_fps)
+                    .ok()
+            };
             self.encoder = unsafe {
                 MfVideoEncoder::new_with_fallback(
                     &self.device,
                     self.codec,
-                    w,
-                    h,
+                    enc_w,
+                    enc_h,
                     self.target_fps,
                     self.bitrate_kbps,
                     true,
@@ -383,6 +419,61 @@ impl VideoCapturer for DxgiMfCapturer {
             self.bitrate_kbps = clamped;
             self.encoder.set_bitrate_kbps(clamped);
         }
+    }
+
+    fn reconfigure(
+        &mut self,
+        req_w: u32,
+        req_h: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+    ) -> anyhow::Result<()> {
+        self.req_w = req_w;
+        self.req_h = req_h;
+        if fps > 0 {
+            self.target_fps = fps.clamp(15, 240);
+        }
+        if bitrate_kbps > 0 {
+            self.bitrate_kbps = bitrate_kbps.clamp(1_000, 150_000);
+        }
+
+        let (enc_w, enc_h) =
+            compute_scaled_dimensions(self.capture_w, self.capture_h, self.req_w, self.req_h);
+        if enc_w != self.width || enc_h != self.height {
+            self.width = enc_w;
+            self.height = enc_h;
+            self.nv12_buf.resize((enc_w as usize * enc_h as usize * 3) / 2, 0);
+            self.gpu_converter = unsafe {
+                GpuColorConverter::new(
+                    &self.device,
+                    self.capture_w,
+                    self.capture_h,
+                    enc_w,
+                    enc_h,
+                    self.target_fps,
+                )
+                .ok()
+            };
+            self.encoder = unsafe {
+                MfVideoEncoder::new_with_fallback(
+                    &self.device,
+                    self.codec,
+                    enc_w,
+                    enc_h,
+                    self.target_fps,
+                    self.bitrate_kbps,
+                    true,
+                    self.gpu_converter.is_some(),
+                )?
+            };
+            self.has_cached_frame = false;
+            self.force_idr = true;
+            info!(enc_w, enc_h, fps = self.target_fps, bitrate = self.bitrate_kbps, "reconfigured stream resolution");
+        } else {
+            self.encoder.set_bitrate_kbps(self.bitrate_kbps);
+            self.force_idr = true;
+        }
+        Ok(())
     }
 
     fn next_frame(&mut self, timeout_ms: u32) -> anyhow::Result<Option<EncodedFrame>> {
@@ -588,11 +679,13 @@ impl DxgiMfCapturer {
                 .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
             let slice = std::slice::from_raw_parts(
                 mapped.pData as *const u8,
-                mapped.RowPitch as usize * self.height as usize,
+                mapped.RowPitch as usize * self.capture_h as usize,
             );
-            bgra_to_nv12(
+            bgra_to_nv12_scaled(
                 slice,
                 mapped.RowPitch as usize,
+                self.capture_w as usize,
+                self.capture_h as usize,
                 self.width as usize,
                 self.height as usize,
                 &mut self.nv12_buf,
@@ -1098,32 +1191,43 @@ fn pack_u32_pair(hi: u32, lo: u32) -> u64 {
     ((hi as u64) << 32) | (lo as u64)
 }
 
-/// Fast BT.601 BGRA-to-NV12 conversion (Y plane + interleaved 2x2 subsampled UV plane).
-fn bgra_to_nv12(bgra: &[u8], stride: usize, width: usize, height: usize, out_nv12: &mut [u8]) {
-    let y_len = width * height;
+/// Fast BT.601 BGRA-to-NV12 conversion with optional CPU nearest downscaling.
+fn bgra_to_nv12_scaled(
+    bgra: &[u8],
+    stride: usize,
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    out_nv12: &mut [u8],
+) {
+    let y_len = dst_w * dst_h;
     let (y_plane, uv_plane) = out_nv12.split_at_mut(y_len);
 
-    for y in 0..height {
-        let row = &bgra[y * stride..y * stride + width * 4];
-        let y_row = &mut y_plane[y * width..(y + 1) * width];
-        for x in 0..width {
-            let b = row[x * 4] as i32;
-            let g = row[x * 4 + 1] as i32;
-            let r = row[x * 4 + 2] as i32;
-            y_row[x] = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(0, 255) as u8;
+    for dy in 0..dst_h {
+        let sy = (dy * src_h) / dst_h;
+        let row = &bgra[sy * stride..sy * stride + src_w * 4];
+        let y_row = &mut y_plane[dy * dst_w..(dy + 1) * dst_w];
+        for dx in 0..dst_w {
+            let sx = (dx * src_w) / dst_w;
+            let b = row[sx * 4] as i32;
+            let g = row[sx * 4 + 1] as i32;
+            let r = row[sx * 4 + 2] as i32;
+            y_row[dx] = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(0, 255) as u8;
         }
 
-        if y % 2 == 0 && (y + 1) < height {
-            let uv_row = &mut uv_plane[(y / 2) * width..(y / 2 + 1) * width];
-            for x in (0..width).step_by(2) {
-                let b = row[x * 4] as i32;
-                let g = row[x * 4 + 1] as i32;
-                let r = row[x * 4 + 2] as i32;
+        if dy % 2 == 0 && (dy + 1) < dst_h {
+            let uv_row = &mut uv_plane[(dy / 2) * dst_w..(dy / 2 + 1) * dst_w];
+            for dx in (0..dst_w).step_by(2) {
+                let sx = (dx * src_w) / dst_w;
+                let b = row[sx * 4] as i32;
+                let g = row[sx * 4 + 1] as i32;
+                let r = row[sx * 4 + 2] as i32;
                 let u = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
                 let v = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
-                uv_row[x] = u;
-                if x + 1 < width {
-                    uv_row[x + 1] = v;
+                uv_row[dx] = u;
+                if dx + 1 < dst_w {
+                    uv_row[dx + 1] = v;
                 }
             }
         }

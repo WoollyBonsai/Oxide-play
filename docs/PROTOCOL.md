@@ -19,6 +19,7 @@ Oxide-play runs over **QUIC (RFC 9000)** + **Unreliable QUIC Datagrams (RFC 9221
 4. `ControlMessage`:
    - `RequestIdr` (client detected unrecoverable frame loss)
    - `SetBitrateKbps` (live manual or adaptive encoder bitrate control)
+   - `SetStreamConfig` (`width`, `height`, `fps`, `bitrate_kbps` live resolution scaling)
    - `GamepadConnect` / `GamepadDisconnect` (Xbox 360 / DS4)
    - `Ping` / `Pong` (RTT & jitter telemetry)
    - `ClipboardText` (bidirectional host <-> client clipboard sync)
@@ -41,5 +42,7 @@ Every datagram starts with a 1-byte `DatagramKind` tag:
 | `0x12` | Client → Host | `KeyboardScancode` (seq, scancode, extended, pressed) |
 | `0x13` | Client → Host | `GamepadState` (seq, slot, buttons, lx, ly, rx, ry, lt, rt) |
 | `0x14` | Client → Host | `TouchFrame` (seq, contact_count, contacts[]) |
+| `0x15` | Client → Host | `PenFrame` (seq, x_norm, y_norm, pressure, tilt_x, tilt_y, flags — Windows Ink) |
+| `0x16` | Client → Host | `HostGesture` (seq, gesture — 3/4-finger Windows trackpad chord) |
 
 > Sequence numbers (`seq`) allow the host and client to drop stale out-of-order datagrams immediately rather than replaying old stick/mouse positions.

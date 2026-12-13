@@ -317,8 +317,8 @@ pub(crate) async fn authenticate_session(
             client_name: client_name.into(),
             username: username.into(),
             supported_codecs,
-            preferred_width: 1920,
-            preferred_height: 1080,
+            preferred_width: 0,
+            preferred_height: 0,
             preferred_fps: 60,
         },
     )

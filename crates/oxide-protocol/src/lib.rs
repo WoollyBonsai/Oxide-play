@@ -21,8 +21,9 @@ pub use discovery::{
 };
 pub use messages::{
     decode_input_datagram, encode_input_datagram, read_control_msg, write_control_msg,
-    ControlMessage, DatagramKind, GamepadKind, InputDatagram, TouchContact, VideoCodec,
-    VideoSliceHeader, PROTOCOL_VERSION,
+    ControlMessage, DatagramKind, GamepadKind, HostGestureKind, InputDatagram, TouchContact,
+    VideoCodec, VideoSliceHeader, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_IN_CONTACT,
+    PEN_FLAG_IN_RANGE, PEN_FLAG_UP, PROTOCOL_VERSION,
 };
 pub use tls::{
     decode_hex, encode_hex, format_fingerprint, generate_self_signed, parse_fingerprint_hex,
@@ -59,6 +60,27 @@ mod tests {
         assert_eq!(encoded[0], DatagramKind::GamepadState as u8);
         let decoded = decode_input_datagram(&encoded).expect("decode");
         assert_eq!(decoded, original);
+
+        let pen = InputDatagram::PenFrame {
+            seq: 99,
+            x_norm: 32768,
+            y_norm: 16384,
+            pressure: 45000,
+            tilt_x: -15,
+            tilt_y: 20,
+            flags: PEN_FLAG_IN_RANGE | PEN_FLAG_IN_CONTACT,
+        };
+        let pen_bytes = encode_input_datagram(&pen).unwrap();
+        assert_eq!(pen_bytes[0], DatagramKind::PenFrame as u8);
+        assert_eq!(decode_input_datagram(&pen_bytes).unwrap(), pen);
+
+        let gesture = InputDatagram::HostGesture {
+            seq: 100,
+            gesture: HostGestureKind::TaskView,
+        };
+        let g_bytes = encode_input_datagram(&gesture).unwrap();
+        assert_eq!(g_bytes[0], DatagramKind::HostGesture as u8);
+        assert_eq!(decode_input_datagram(&g_bytes).unwrap(), gesture);
     }
 
     #[test]

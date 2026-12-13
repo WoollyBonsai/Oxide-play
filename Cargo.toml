@@ -4,6 +4,7 @@ members = [
     "crates/oxide-protocol",
     "crates/oxide-host",
     "crates/oxide-client",
+    "crates/oxide-android-core",
 ]
 
 [workspace.package]

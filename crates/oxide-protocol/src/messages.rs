@@ -61,6 +61,12 @@ pub enum ControlMessage {
     },
     RequestIdr,
     SetBitrateKbps(u32),
+    SetStreamConfig {
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+    },
     GamepadConnect {
         slot: u8,
         kind: GamepadKind,
@@ -89,6 +95,30 @@ pub enum DatagramKind {
     KeyboardScancode = 0x12,
     GamepadState = 0x13,
     TouchFrame = 0x14,
+    PenFrame = 0x15,
+    HostGesture = 0x16,
+}
+
+/// Bitflags for `InputDatagram::PenFrame::flags` (Windows Ink stylus events).
+pub const PEN_FLAG_IN_RANGE: u8 = 0x01;
+pub const PEN_FLAG_IN_CONTACT: u8 = 0x02;
+pub const PEN_FLAG_BARREL: u8 = 0x04;
+pub const PEN_FLAG_ERASER: u8 = 0x08;
+pub const PEN_FLAG_UP: u8 = 0x10;
+
+/// Multi-finger Windows Precision Trackpad gestures executed atomically on the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HostGestureKind {
+    TaskView,
+    ShowDesktop,
+    SwitchAppNext,
+    SwitchAppPrev,
+    DesktopLeft,
+    DesktopRight,
+    MaximizeWindow,
+    MinimizeWindow,
+    ActionCenter,
+    Search,
 }
 
 /// Header preceding each fragmented video NAL slice datagram.
@@ -153,6 +183,21 @@ pub enum InputDatagram {
         seq: u32,
         contacts: Vec<TouchContact>,
     },
+    /// Windows Ink / stylus input with pressure (0..65535 -> 0..1024 Win32) and tilt.
+    PenFrame {
+        seq: u32,
+        x_norm: u16,
+        y_norm: u16,
+        pressure: u16,
+        tilt_x: i8,
+        tilt_y: i8,
+        flags: u8,
+    },
+    /// Atomic multi-finger precision trackpad gesture chord.
+    HostGesture {
+        seq: u32,
+        gesture: HostGestureKind,
+    },
 }
 
 /// Write a length-prefixed control message onto a reliable QUIC stream.
@@ -197,6 +242,8 @@ pub fn encode_input_datagram(msg: &InputDatagram) -> anyhow::Result<Bytes> {
         InputDatagram::KeyboardScancode { .. } => DatagramKind::KeyboardScancode,
         InputDatagram::GamepadState { .. } => DatagramKind::GamepadState,
         InputDatagram::TouchFrame { .. } => DatagramKind::TouchFrame,
+        InputDatagram::PenFrame { .. } => DatagramKind::PenFrame,
+        InputDatagram::HostGesture { .. } => DatagramKind::HostGesture,
     };
     let payload = bincode::serialize(msg)?;
     let mut buf = BytesMut::with_capacity(1 + payload.len());
@@ -216,6 +263,8 @@ pub fn decode_input_datagram(raw: &[u8]) -> anyhow::Result<InputDatagram> {
         InputDatagram::KeyboardScancode { .. } => DatagramKind::KeyboardScancode as u8,
         InputDatagram::GamepadState { .. } => DatagramKind::GamepadState as u8,
         InputDatagram::TouchFrame { .. } => DatagramKind::TouchFrame as u8,
+        InputDatagram::PenFrame { .. } => DatagramKind::PenFrame as u8,
+        InputDatagram::HostGesture { .. } => DatagramKind::HostGesture as u8,
     };
     anyhow::ensure!(
         tag == expected_tag,
