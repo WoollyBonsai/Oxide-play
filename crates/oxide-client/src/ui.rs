@@ -2,6 +2,7 @@
 
 use crate::decoder::DecoderPreference;
 use crate::known_hosts::{ClientProfiles, KnownHosts};
+use crate::warp::{global_warp, CloudflareWarpService, WarpStatus};
 use crate::{discover_hosts, CodecPreference};
 use eframe::egui;
 use oxide_protocol::{DiscoveryBeacon, DEFAULT_DISCOVERY_PORT, DEFAULT_PORT};
@@ -20,6 +21,7 @@ enum UiTrustChoice {
 enum BgEvent {
     DiscoveryDone(Result<Vec<(SocketAddr, DiscoveryBeacon)>, String>),
     SessionEnded(Result<(), String>),
+    WarpFinished(Result<SocketAddr, String>),
 }
 
 pub fn run_client_ui() -> anyhow::Result<()> {
@@ -51,6 +53,9 @@ struct ClientUiApp {
     codec_pref: CodecPreference,
     enable_audio: bool,
     lock_mouse: bool,
+    warp_enabled: bool,
+    warp_use_http2: bool,
+    warp_busy: bool,
     broadcast_target: String,
     discovered: Vec<(SocketAddr, DiscoveryBeacon)>,
     known_hosts: KnownHosts,
@@ -82,7 +87,10 @@ impl ClientUiApp {
             profiles.default_username.clone()
         };
 
-        Self {
+        let enable_warp_on_boot = profiles.warp_enabled && CloudflareWarpService::is_supported();
+        let warp_use_http2 = profiles.warp_use_http2;
+
+        let mut app = Self {
             host,
             port,
             username,
@@ -94,6 +102,9 @@ impl ClientUiApp {
             codec_pref: CodecPreference::Auto,
             enable_audio: true,
             lock_mouse: false,
+            warp_enabled: enable_warp_on_boot,
+            warp_use_http2,
+            warp_busy: false,
             broadcast_target: format!("255.255.255.255:{DEFAULT_DISCOVERY_PORT}"),
             discovered: Vec::new(),
             known_hosts,
@@ -105,7 +116,11 @@ impl ClientUiApp {
                     .into(),
             bg_tx,
             bg_rx,
+        };
+        if enable_warp_on_boot {
+            app.start_warp();
         }
+        app
     }
 
     fn save_profile(&mut self) {
@@ -113,7 +128,33 @@ impl ClientUiApp {
         self.profiles.last_host = self.host.trim().to_string();
         self.profiles.last_port = Some(self.port);
         self.profiles.setup_completed = true;
+        self.profiles.warp_enabled = self.warp_enabled;
+        self.profiles.warp_use_http2 = self.warp_use_http2;
         let _ = self.profiles.save(&ClientProfiles::default_path());
+    }
+
+    fn start_warp(&mut self) {
+        if self.warp_busy {
+            return;
+        }
+        self.warp_enabled = true;
+        self.warp_busy = true;
+        self.save_profile();
+        self.status_banner = "Connecting to Cloudflare 1.1.1.1 WARP...".into();
+        let use_http2 = self.warp_use_http2;
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let res = global_warp().start(use_http2).map_err(|e| e.to_string());
+            let _ = tx.send(BgEvent::WarpFinished(res));
+        });
+    }
+
+    fn stop_warp(&mut self) {
+        self.warp_enabled = false;
+        self.warp_busy = false;
+        self.save_profile();
+        global_warp().stop();
+        self.status_banner = "1.1.1.1 WARP disconnected.".into();
     }
 
     fn start_scan(&mut self) {
@@ -152,6 +193,25 @@ impl ClientUiApp {
             return;
         }
 
+        if self.warp_enabled {
+            let snap = global_warp().snapshot();
+            match snap.status {
+                WarpStatus::Connected if snap.socks_port > 0 => {}
+                WarpStatus::Connecting => {
+                    self.status_banner =
+                        "1.1.1.1 WARP is still connecting — wait a moment and click Connect & Play again."
+                            .into();
+                    return;
+                }
+                _ => {
+                    self.status_banner =
+                        "1.1.1.1 WARP is enabled but not connected; click WARP toggle to retry or turn WARP off."
+                            .into();
+                    return;
+                }
+            }
+        }
+
         self.save_profile();
 
         let exe = match std::env::current_exe() {
@@ -171,6 +231,12 @@ impl ClientUiApp {
             .arg("--user")
             .arg(self.username.trim())
             .env("OXIDE_PASSWORD", &self.password);
+
+        if self.warp_enabled {
+            if let Some(socks_addr) = global_warp().snapshot().socks_addr() {
+                cmd.args(["--socks5", &socks_addr.to_string()]);
+            }
+        }
 
         match self.decoder_pref {
             DecoderPreference::Auto => cmd.args(["--decoder", "auto"]),
@@ -260,6 +326,20 @@ impl eframe::App for ClientUiApp {
                     self.streaming = false;
                     self.known_hosts = KnownHosts::load(&KnownHosts::default_path());
                     self.status_banner = format!("Connection failed: {err}");
+                }
+                BgEvent::WarpFinished(Ok(addr)) => {
+                    self.warp_busy = false;
+                    let snap = global_warp().snapshot();
+                    self.status_banner = format!(
+                        "1.1.1.1 WARP connected ({}, socks5://{addr}).",
+                        snap.active_transport
+                    );
+                }
+                BgEvent::WarpFinished(Err(err)) => {
+                    self.warp_busy = false;
+                    self.warp_enabled = false;
+                    self.save_profile();
+                    self.status_banner = format!("1.1.1.1 WARP failed: {err}");
                 }
             }
         }
@@ -373,6 +453,87 @@ impl eframe::App for ClientUiApp {
                             });
                             ui.end_row();
                         });
+                });
+
+                ui.add_space(8.0);
+                ui.group(|ui| {
+                    ui.strong("Cloudflare 1.1.1.1 WARP (Firewall / Campus Bypass)");
+                    let snap = global_warp().snapshot();
+                    ui.horizontal(|ui| {
+                        let (btn_label, badge_color) = match snap.status {
+                            WarpStatus::Connected => (
+                                "WARP 1.1.1.1 ON",
+                                egui::Color32::from_rgb(60, 200, 110),
+                            ),
+                            WarpStatus::Connecting => (
+                                "WARP Connecting...",
+                                egui::Color32::from_rgb(230, 180, 70),
+                            ),
+                            WarpStatus::Error => (
+                                "WARP Error (Retry)",
+                                egui::Color32::from_rgb(220, 90, 90),
+                            ),
+                            WarpStatus::Disconnected => (
+                                "WARP OFF",
+                                egui::Color32::from_rgb(160, 160, 160),
+                            ),
+                        };
+
+                        let can_click = CloudflareWarpService::is_supported()
+                            && !self.warp_busy
+                            && snap.status != WarpStatus::Connecting;
+                        ui.add_enabled_ui(can_click, |ui| {
+                            if ui
+                                .button(egui::RichText::new(btn_label).strong().color(badge_color))
+                                .clicked()
+                            {
+                                if self.warp_enabled || snap.status == WarpStatus::Connected {
+                                    self.stop_warp();
+                                } else {
+                                    self.start_warp();
+                                }
+                            }
+                        });
+
+                        let http2_enabled = snap.status == WarpStatus::Disconnected
+                            || snap.status == WarpStatus::Error;
+                        ui.add_enabled_ui(http2_enabled, |ui| {
+                            if ui
+                                .checkbox(
+                                    &mut self.warp_use_http2,
+                                    "HTTP/2 TCP 443 (Firewall-safe)",
+                                )
+                                .changed()
+                            {
+                                self.save_profile();
+                            }
+                        });
+                    });
+
+                    match snap.status {
+                        WarpStatus::Connected => {
+                            ui.small(format!(
+                                "Tunnel active: {} via socks5://127.0.0.1:{} (all client QUIC traffic & DNS routed through 1.1.1.1 WARP)",
+                                snap.active_transport, snap.socks_port
+                            ));
+                        }
+                        WarpStatus::Connecting => {
+                            ui.small("Establishing embedded usque MASQUE tunnel to 1.1.1.1...");
+                        }
+                        WarpStatus::Error => {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(220, 110, 110),
+                                format!("WARP error: {}", snap.last_error),
+                            );
+                        }
+                        WarpStatus::Disconnected => {
+                            if CloudflareWarpService::is_supported() {
+                                ui.small("Enable to tunnel Oxide-play QUIC traffic through built-in 1.1.1.1 WARP without admin rights.");
+                            } else {
+                                ui.small("Built-in usque.exe WARP is bundled on Windows; on Linux/macOS pass --socks5 <addr>.");
+                            }
+                        }
+                    }
                 });
 
                 ui.add_space(8.0);
@@ -511,5 +672,9 @@ impl eframe::App for ClientUiApp {
                 );
             });
         });
+    }
+
+    fn on_exit(&mut self) {
+        global_warp().stop();
     }
 }

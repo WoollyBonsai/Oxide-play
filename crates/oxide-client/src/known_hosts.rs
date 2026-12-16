@@ -65,8 +65,12 @@ impl KnownHosts {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Optional saved login profile on the client device (stored in `profiles.toml`).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientProfiles {
     #[serde(default)]
     pub default_username: String,
@@ -76,6 +80,23 @@ pub struct ClientProfiles {
     pub last_port: Option<u16>,
     #[serde(default)]
     pub setup_completed: bool,
+    #[serde(default)]
+    pub warp_enabled: bool,
+    #[serde(default = "default_true")]
+    pub warp_use_http2: bool,
+}
+
+impl Default for ClientProfiles {
+    fn default() -> Self {
+        Self {
+            default_username: String::new(),
+            last_host: String::new(),
+            last_port: None,
+            setup_completed: false,
+            warp_enabled: false,
+            warp_use_http2: true,
+        }
+    }
 }
 
 impl ClientProfiles {

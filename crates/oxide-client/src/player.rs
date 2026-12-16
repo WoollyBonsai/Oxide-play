@@ -13,6 +13,7 @@ use oxide_protocol::{
     VideoCodec,
 };
 use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, Notify};
@@ -54,6 +55,7 @@ pub fn run_live_player(
     enable_audio: bool,
     decoder_pref: DecoderPreference,
     codec_pref: CodecPreference,
+    socks5_proxy: Option<SocketAddr>,
 ) -> anyhow::Result<()> {
     let event_loop = EventLoop::<PlayerEvent>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
@@ -89,7 +91,8 @@ pub fn run_live_player(
         .build()?;
 
     let (endpoint, conn, send_stream, recv_stream, codec, stream_w, stream_h) = rt.block_on(async {
-        let (endpoint, conn, peer_fp) = crate::connect_quic(&host, port, trust_mode).await?;
+        let (endpoint, conn, peer_fp) =
+            crate::connect_quic(&host, port, trust_mode, socks5_proxy).await?;
         let (mut send, mut recv) = conn.open_bi().await?;
         let (session_id, codec, width, height, fps) = crate::authenticate_session(
             &mut send,

@@ -13,12 +13,14 @@ bytemuck = { version = "1.25", features = ["derive"] }
 clap.workspace = true
 cpal = "0.18"
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu", "wayland", "x11"] }
+flate2 = "1.1"
 gilrs = "0.11"
 gpu-video = "0.5"
 openh264 = "0.9"
 oxide-protocol = { path = "../oxide-protocol" }
 pollster = "0.4"
 quinn.workspace = true
+ring.workspace = true
 rpassword = "7"
 serde.workspace = true
 tokio.workspace = true

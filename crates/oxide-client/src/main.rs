@@ -7,6 +7,8 @@ mod input_map;
 mod known_hosts;
 mod player;
 mod ui;
+mod warp;
+mod warp_socks;
 #[cfg(windows)]
 mod windows_decoder;
 
@@ -14,11 +16,11 @@ use clap::{Parser, ValueEnum};
 use decoder::DecoderPreference;
 use known_hosts::{build_strict_pin_policy, KnownHosts};
 use oxide_protocol::{
-    bind_client_endpoint_observed, compute_scram_client_proof, decode_audio_datagram,
-    decode_discovery_msg, encode_discovery_msg, encode_input_datagram, parse_fingerprint_hex,
-    read_control_msg, verify_server_proof, write_control_msg, ControlMessage, DatagramKind,
-    DiscoveryMessage, FrameReassembler, GamepadKind, InputDatagram, VideoCodec,
-    DEFAULT_DISCOVERY_PORT, DEFAULT_PORT, PROTOCOL_VERSION,
+    bind_client_endpoint_observed, bind_client_endpoint_with_socket, compute_scram_client_proof,
+    decode_audio_datagram, decode_discovery_msg, encode_discovery_msg, encode_input_datagram,
+    parse_fingerprint_hex, read_control_msg, verify_server_proof, write_control_msg,
+    ControlMessage, DatagramKind, DiscoveryMessage, FrameReassembler, GamepadKind, InputDatagram,
+    VideoCodec, DEFAULT_DISCOVERY_PORT, DEFAULT_PORT, PROTOCOL_VERSION,
 };
 use std::io::{IsTerminal, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -121,6 +123,18 @@ struct Args {
     /// Launch the graphical Client Launcher UI (auto-enabled when launched with no arguments).
     #[arg(long)]
     ui: bool,
+
+    /// Connect through the built-in Cloudflare 1.1.1.1 WARP tunnel.
+    #[arg(long)]
+    warp: bool,
+
+    /// Prefer WARP MASQUE QUIC (HTTP/3) instead of firewall-safe HTTP/2 over TCP/443.
+    #[arg(long)]
+    warp_quic: bool,
+
+    /// Route QUIC UDP traffic through an existing SOCKS5 UDP relay (e.g., 127.0.0.1:1080).
+    #[arg(long)]
+    socks5: Option<SocketAddr>,
 }
 
 fn resolve_credentials(user: String, password: String) -> anyhow::Result<(String, String)> {
@@ -185,8 +199,19 @@ fn main() -> anyhow::Result<()> {
 
     let (username, password) = resolve_credentials(args.user.clone(), args.password.clone())?;
 
-    if args.play {
-        return player::run_live_player(
+    let mut started_warp = false;
+    let socks5_proxy = if let Some(addr) = args.socks5 {
+        Some(addr)
+    } else if args.warp {
+        let addr = warp::global_warp().start(!args.warp_quic)?;
+        started_warp = true;
+        Some(addr)
+    } else {
+        None
+    };
+
+    let outcome = if args.play {
+        player::run_live_player(
             args.host,
             args.port,
             trust_mode,
@@ -196,13 +221,19 @@ fn main() -> anyhow::Result<()> {
             !args.no_audio,
             args.decoder,
             args.codec,
-        );
-    }
+            socks5_proxy,
+        )
+    } else {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(run_cli_probe(args, username, password, trust_mode, socks5_proxy))
+    };
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
-    rt.block_on(run_cli_probe(args, username, password, trust_mode))
+    if started_warp {
+        warp::global_warp().stop();
+    }
+    outcome
 }
 
 pub(crate) async fn discover_hosts(
@@ -260,35 +291,44 @@ pub(crate) async fn connect_quic(
     host: &str,
     port: u16,
     trust_mode: TrustMode,
+    socks5_proxy: Option<SocketAddr>,
 ) -> anyhow::Result<(quinn::Endpoint, quinn::Connection, [u8; 32])> {
-    let target_addr: SocketAddr = tokio::net::lookup_host((host, port))
-        .await?
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("could not resolve {host}:{port}"))?;
-
-    let local_bind = if target_addr.is_ipv6() {
-        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+    let target_addr: SocketAddr = if let Some(proxy_addr) = socks5_proxy {
+        let ip = warp_socks::resolve_host_via_socks5_dns(proxy_addr, host).await?;
+        SocketAddr::new(ip, port)
     } else {
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+        tokio::net::lookup_host((host, port))
+            .await?
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("could not resolve {host}:{port}"))?
     };
 
-    let (endpoint, observed_fp) = match trust_mode {
-        TrustMode::AutoTofu | TrustMode::InsecureTofu => {
-            bind_client_endpoint_observed(local_bind, None, None)?
-        }
-        TrustMode::Pinned(fp) => {
-            bind_client_endpoint_observed(local_bind, Some(fp), None)?
-        }
-        TrustMode::StrictPin => {
-            let policy = build_strict_pin_policy(
+    let (expected_fp, policy) = match trust_mode {
+        TrustMode::AutoTofu | TrustMode::InsecureTofu => (None, None),
+        TrustMode::Pinned(fp) => (Some(fp), None),
+        TrustMode::StrictPin => (
+            None,
+            Some(build_strict_pin_policy(
                 format!("{host}:{port}"),
                 None,
                 KnownHosts::default_path(),
-            );
-            bind_client_endpoint_observed(local_bind, None, Some(policy))?
-        }
+            )),
+        ),
     };
-    info!(%target_addr, "connecting over single-port QUIC");
+
+    let (endpoint, observed_fp) = if let Some(proxy_addr) = socks5_proxy {
+        let sock = warp_socks::Socks5UdpSocket::connect(proxy_addr).await?;
+        info!(%proxy_addr, %target_addr, "connecting over single-port QUIC via SOCKS5/WARP");
+        bind_client_endpoint_with_socket(sock, expected_fp, policy)?
+    } else {
+        let local_bind = if target_addr.is_ipv6() {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+        } else {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+        };
+        info!(%target_addr, "connecting over single-port QUIC");
+        bind_client_endpoint_observed(local_bind, expected_fp, policy)?
+    };
     let conn = endpoint.connect(target_addr, "localhost")?.await?;
     let peer_fp = observed_fp
         .lock()
@@ -388,8 +428,10 @@ async fn run_cli_probe(
     username: String,
     password: String,
     trust_mode: TrustMode,
+    socks5_proxy: Option<SocketAddr>,
 ) -> anyhow::Result<()> {
-    let (endpoint, conn, peer_fp) = connect_quic(&args.host, args.port, trust_mode).await?;
+    let (endpoint, conn, peer_fp) =
+        connect_quic(&args.host, args.port, trust_mode, socks5_proxy).await?;
     let (mut send, mut recv) = conn.open_bi().await?;
 
     let (session_id, codec, width, height, fps) = authenticate_session(

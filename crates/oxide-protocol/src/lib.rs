@@ -31,8 +31,8 @@ pub use tls::{
 };
 pub use transport::{
     bind_client_endpoint, bind_client_endpoint_observed, bind_client_endpoint_with_policy,
-    build_client_config, build_client_config_with_policy, build_server_config,
-    gaming_transport_config, ALPN_PROTOCOL, DEFAULT_PORT,
+    bind_client_endpoint_with_socket, build_client_config, build_client_config_with_policy,
+    build_server_config, gaming_transport_config, ALPN_PROTOCOL, DEFAULT_PORT,
 };
 pub use video::{
     decode_slice_datagram, encode_slice_datagram, packetize_video_frame, FrameReassembler,

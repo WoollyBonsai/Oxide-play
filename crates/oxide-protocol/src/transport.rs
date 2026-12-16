@@ -105,3 +105,26 @@ pub fn bind_client_endpoint_observed(
     endpoint.set_default_client_config(build_client_config_with_verifier(verifier)?);
     Ok((endpoint, observed))
 }
+
+/// Bind a client QUIC endpoint over a custom `AsyncUdpSocket` (e.g., SOCKS5 UDP relay for 1.1.1.1 WARP)
+/// and return an `ObservedFingerprint` slot populated during TLS handshake.
+pub fn bind_client_endpoint_with_socket(
+    socket: Arc<dyn quinn::AsyncUdpSocket>,
+    expected_fingerprint: Option<[u8; 32]>,
+    policy: Option<FingerprintCheckFn>,
+) -> anyhow::Result<(quinn::Endpoint, ObservedFingerprint)> {
+    let observed = Arc::new(Mutex::new(None));
+    let verifier = Arc::new(FingerprintVerifier::with_observer(
+        expected_fingerprint,
+        policy,
+        Arc::clone(&observed),
+    ));
+    let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        None,
+        socket,
+        Arc::new(quinn::TokioRuntime),
+    )?;
+    endpoint.set_default_client_config(build_client_config_with_verifier(verifier)?);
+    Ok((endpoint, observed))
+}
