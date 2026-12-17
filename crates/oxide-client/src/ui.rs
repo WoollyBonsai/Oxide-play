@@ -53,6 +53,9 @@ struct ClientUiApp {
     codec_pref: CodecPreference,
     enable_audio: bool,
     lock_mouse: bool,
+    preferred_width: u32,
+    preferred_height: u32,
+    preferred_fps: u32,
     warp_enabled: bool,
     warp_use_http2: bool,
     warp_busy: bool,
@@ -89,6 +92,9 @@ impl ClientUiApp {
 
         let enable_warp_on_boot = profiles.warp_enabled && CloudflareWarpService::is_supported();
         let warp_use_http2 = profiles.warp_use_http2;
+        let preferred_width = profiles.preferred_width;
+        let preferred_height = profiles.preferred_height;
+        let preferred_fps = profiles.preferred_fps.clamp(15, 240);
 
         let mut app = Self {
             host,
@@ -102,6 +108,9 @@ impl ClientUiApp {
             codec_pref: CodecPreference::Auto,
             enable_audio: true,
             lock_mouse: false,
+            preferred_width,
+            preferred_height,
+            preferred_fps,
             warp_enabled: enable_warp_on_boot,
             warp_use_http2,
             warp_busy: false,
@@ -130,6 +139,9 @@ impl ClientUiApp {
         self.profiles.setup_completed = true;
         self.profiles.warp_enabled = self.warp_enabled;
         self.profiles.warp_use_http2 = self.warp_use_http2;
+        self.profiles.preferred_width = self.preferred_width;
+        self.profiles.preferred_height = self.preferred_height;
+        self.profiles.preferred_fps = self.preferred_fps;
         let _ = self.profiles.save(&ClientProfiles::default_path());
     }
 
@@ -230,7 +242,18 @@ impl ClientUiApp {
             .arg(self.port.to_string())
             .arg("--user")
             .arg(self.username.trim())
+            .arg("--fps")
+            .arg(self.preferred_fps.clamp(15, 240).to_string())
             .env("OXIDE_PASSWORD", &self.password);
+
+        if self.preferred_width >= 320 && self.preferred_height >= 240 {
+            cmd.args([
+                "--width",
+                &(self.preferred_width & !1).to_string(),
+                "--height",
+                &(self.preferred_height & !1).to_string(),
+            ]);
+        }
 
         if self.warp_enabled {
             if let Some(socks_addr) = global_warp().snapshot().socks_addr() {
@@ -568,6 +591,99 @@ impl eframe::App for ClientUiApp {
                                     CodecPreference::Hevc,
                                     "HEVC (H.265)",
                                 );
+                            });
+                            ui.end_row();
+
+                            ui.label("Stream Resolution:");
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    for (label, w, h) in [
+                                        ("Native (Host)", 0u32, 0u32),
+                                        ("1080p", 1920, 1080),
+                                        ("720p", 1280, 720),
+                                        ("540p", 960, 540),
+                                    ] {
+                                        let selected = self.preferred_width == w
+                                            && self.preferred_height == h;
+                                        if ui.selectable_label(selected, label).clicked() {
+                                            self.preferred_width = w;
+                                            self.preferred_height = h;
+                                            self.save_profile();
+                                        }
+                                    }
+                                    if ui
+                                        .button("Match System")
+                                        .on_hover_text("Set stream resolution to this monitor's physical resolution")
+                                        .clicked()
+                                    {
+                                        let mon_opt = ui.ctx().input(|i| i.viewport().monitor_size);
+                                        if let Some(mon) = mon_opt {
+                                            let ppp = ui.ctx().pixels_per_point().max(1.0);
+                                            let sys_w = ((mon.x * ppp).round() as u32 & !1).max(320);
+                                            let sys_h = ((mon.y * ppp).round() as u32 & !1).max(240);
+                                            self.preferred_width = sys_w;
+                                            self.preferred_height = sys_h;
+                                            self.save_profile();
+                                            self.status_banner = format!(
+                                                "Matched system display resolution: {sys_w}x{sys_h}"
+                                            );
+                                        }
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Custom:");
+                                    let w_changed = ui
+                                        .add(
+                                            egui::DragValue::new(&mut self.preferred_width)
+                                                .range(0..=7680)
+                                                .speed(2),
+                                        )
+                                        .changed();
+                                    ui.label("x");
+                                    let h_changed = ui
+                                        .add(
+                                            egui::DragValue::new(&mut self.preferred_height)
+                                                .range(0..=4320)
+                                                .speed(2),
+                                        )
+                                        .changed();
+                                    if w_changed || h_changed {
+                                        self.preferred_width &= !1;
+                                        self.preferred_height &= !1;
+                                        self.save_profile();
+                                    }
+                                    if self.preferred_width == 0 || self.preferred_height == 0 {
+                                        ui.small("(0x0 = host native)");
+                                    } else {
+                                        ui.small(format!(
+                                            "({}x{} requested)",
+                                            self.preferred_width, self.preferred_height
+                                        ));
+                                    }
+                                });
+                            });
+                            ui.end_row();
+
+                            ui.label("Preferred FPS:");
+                            ui.horizontal(|ui| {
+                                for fps in [30u32, 60, 120, 144] {
+                                    if ui
+                                        .selectable_label(self.preferred_fps == fps, format!("{fps}"))
+                                        .clicked()
+                                    {
+                                        self.preferred_fps = fps;
+                                        self.save_profile();
+                                    }
+                                }
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut self.preferred_fps)
+                                            .range(15..=240),
+                                    )
+                                    .changed()
+                                {
+                                    self.save_profile();
+                                }
                             });
                             ui.end_row();
 

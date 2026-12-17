@@ -69,6 +69,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_fps() -> u32 {
+    60
+}
+
 /// Optional saved login profile on the client device (stored in `profiles.toml`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientProfiles {
@@ -84,6 +88,12 @@ pub struct ClientProfiles {
     pub warp_enabled: bool,
     #[serde(default = "default_true")]
     pub warp_use_http2: bool,
+    #[serde(default)]
+    pub preferred_width: u32,
+    #[serde(default)]
+    pub preferred_height: u32,
+    #[serde(default = "default_fps")]
+    pub preferred_fps: u32,
 }
 
 impl Default for ClientProfiles {
@@ -95,6 +105,9 @@ impl Default for ClientProfiles {
             setup_completed: false,
             warp_enabled: false,
             warp_use_http2: true,
+            preferred_width: 0,
+            preferred_height: 0,
+            preferred_fps: 60,
         }
     }
 }

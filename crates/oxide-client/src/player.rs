@@ -56,6 +56,9 @@ pub fn run_live_player(
     decoder_pref: DecoderPreference,
     codec_pref: CodecPreference,
     socks5_proxy: Option<SocketAddr>,
+    preferred_width: u32,
+    preferred_height: u32,
+    preferred_fps: u32,
 ) -> anyhow::Result<()> {
     let event_loop = EventLoop::<PlayerEvent>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
@@ -105,6 +108,9 @@ pub fn run_live_player(
             &username,
             &password,
             supported_codecs,
+            preferred_width,
+            preferred_height,
+            preferred_fps,
         )
         .await?;
         info!(session_id, ?codec, width, height, fps, "live stream session accepted");

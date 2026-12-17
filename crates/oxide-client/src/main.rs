@@ -135,6 +135,70 @@ struct Args {
     /// Route QUIC UDP traffic through an existing SOCKS5 UDP relay (e.g., 127.0.0.1:1080).
     #[arg(long)]
     socks5: Option<SocketAddr>,
+
+    /// Requested stream resolution preset (`native`, `540p`, `720p`, `900p`, `1080p`, `1440p`, `4k`) or `WIDTHxHEIGHT`.
+    #[arg(long)]
+    resolution: Option<String>,
+
+    /// Explicit requested stream width (`0` = host native, overrides --resolution).
+    #[arg(long, default_value_t = 0)]
+    width: u32,
+
+    /// Explicit requested stream height (`0` = host native, overrides --resolution).
+    #[arg(long, default_value_t = 0)]
+    height: u32,
+
+    /// Preferred stream FPS (`15..=240`).
+    #[arg(long, default_value_t = 60)]
+    fps: u32,
+}
+
+pub(crate) fn parse_resolution_spec(spec: &str) -> anyhow::Result<(u32, u32)> {
+    let norm = spec.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "native" | "auto" | "host" | "0" | "0x0" => Ok((0, 0)),
+        "540p" => Ok((960, 540)),
+        "720p" => Ok((1280, 720)),
+        "900p" => Ok((1600, 900)),
+        "1080p" => Ok((1920, 1080)),
+        "1440p" => Ok((2560, 1440)),
+        "4k" | "2160p" => Ok((3840, 2160)),
+        _ => {
+            let (w_str, h_str) = norm
+                .split_once('x')
+                .ok_or_else(|| anyhow::anyhow!("invalid --resolution '{spec}' (expected native, 720p, 1080p, 1440p, 4k, or WIDTHxHEIGHT)"))?;
+            let w: u32 = w_str
+                .trim()
+                .parse()
+                .map_err(|_| anyhow::anyhow!("invalid width in --resolution '{spec}'"))?;
+            let h: u32 = h_str
+                .trim()
+                .parse()
+                .map_err(|_| anyhow::anyhow!("invalid height in --resolution '{spec}'"))?;
+            anyhow::ensure!(
+                (w == 0 && h == 0) || (w >= 320 && h >= 240),
+                "resolution '{spec}' too small (use 0x0 for native or at least 320x240)"
+            );
+            Ok((w & !1, h & !1))
+        }
+    }
+}
+
+fn resolve_requested_stream_mode(args: &Args) -> anyhow::Result<(u32, u32, u32)> {
+    let (mut w, mut h) = match &args.resolution {
+        Some(spec) => parse_resolution_spec(spec)?,
+        None => (0, 0),
+    };
+    if args.width > 0 || args.height > 0 {
+        anyhow::ensure!(
+            args.width >= 320 && args.height >= 240,
+            "both --width (>=320) and --height (>=240) must be specified when overriding resolution"
+        );
+        w = args.width & !1;
+        h = args.height & !1;
+    }
+    let fps = args.fps.clamp(15, 240);
+    Ok((w, h, fps))
 }
 
 fn resolve_credentials(user: String, password: String) -> anyhow::Result<(String, String)> {
@@ -198,6 +262,7 @@ fn main() -> anyhow::Result<()> {
     };
 
     let (username, password) = resolve_credentials(args.user.clone(), args.password.clone())?;
+    let (req_w, req_h, req_fps) = resolve_requested_stream_mode(&args)?;
 
     let mut started_warp = false;
     let socks5_proxy = if let Some(addr) = args.socks5 {
@@ -222,12 +287,24 @@ fn main() -> anyhow::Result<()> {
             args.decoder,
             args.codec,
             socks5_proxy,
+            req_w,
+            req_h,
+            req_fps,
         )
     } else {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?;
-        rt.block_on(run_cli_probe(args, username, password, trust_mode, socks5_proxy))
+        rt.block_on(run_cli_probe(
+            args,
+            username,
+            password,
+            trust_mode,
+            socks5_proxy,
+            req_w,
+            req_h,
+            req_fps,
+        ))
     };
 
     if started_warp {
@@ -349,6 +426,9 @@ pub(crate) async fn authenticate_session(
     username: &str,
     password: &str,
     supported_codecs: Vec<VideoCodec>,
+    preferred_width: u32,
+    preferred_height: u32,
+    preferred_fps: u32,
 ) -> anyhow::Result<(u64, VideoCodec, u32, u32, u32)> {
     write_control_msg(
         send,
@@ -357,9 +437,9 @@ pub(crate) async fn authenticate_session(
             client_name: client_name.into(),
             username: username.into(),
             supported_codecs,
-            preferred_width: 0,
-            preferred_height: 0,
-            preferred_fps: 60,
+            preferred_width,
+            preferred_height,
+            preferred_fps,
         },
     )
     .await?;
@@ -429,6 +509,9 @@ async fn run_cli_probe(
     password: String,
     trust_mode: TrustMode,
     socks5_proxy: Option<SocketAddr>,
+    preferred_width: u32,
+    preferred_height: u32,
+    preferred_fps: u32,
 ) -> anyhow::Result<()> {
     let (endpoint, conn, peer_fp) =
         connect_quic(&args.host, args.port, trust_mode, socks5_proxy).await?;
@@ -445,6 +528,9 @@ async fn run_cli_probe(
         &username,
         &password,
         vec![VideoCodec::H264, VideoCodec::Hevc],
+        preferred_width,
+        preferred_height,
+        preferred_fps,
     )
     .await?;
     println!("Authenticated! session_id={session_id} codec={codec:?} {width}x{height}@{fps}Hz");
@@ -559,4 +645,22 @@ async fn run_cli_probe(
     conn.close(0u32.into(), b"bye");
     endpoint.wait_idle().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_resolution_spec;
+
+    #[test]
+    fn parses_resolution_presets_and_custom_dimensions() {
+        assert_eq!(parse_resolution_spec("native").unwrap(), (0, 0));
+        assert_eq!(parse_resolution_spec("720p").unwrap(), (1280, 720));
+        assert_eq!(parse_resolution_spec("1080p").unwrap(), (1920, 1080));
+        assert_eq!(parse_resolution_spec("1440p").unwrap(), (2560, 1440));
+        assert_eq!(parse_resolution_spec("4K").unwrap(), (3840, 2160));
+        assert_eq!(parse_resolution_spec("1366x768").unwrap(), (1366, 768));
+        assert_eq!(parse_resolution_spec("1365x767").unwrap(), (1364, 766));
+        assert!(parse_resolution_spec("100x100").is_err());
+        assert!(parse_resolution_spec("bad").is_err());
+    }
 }
